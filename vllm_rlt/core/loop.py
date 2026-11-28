@@ -24,13 +24,9 @@ class LoopLayout:
 
     @classmethod
     def from_model_config(cls, model_config) -> "LoopLayout":
-        text = model_config.hf_text_config
-        if text.model_type == "ouro":
-            return cls(text.total_ut_steps, False, False, True, early_exit=True)
-        loop = getattr(text, "loop_config", None)
-        if loop and hasattr(text, "num_loop_passes"):
-            return cls(text.num_loop_passes, True, True, loop["is_varloop"])
-        raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
+        from vllm_rlt.models.specs import model_layout
+
+        return model_layout(model_config)
 
 
 @dataclass(frozen=True, slots=True)

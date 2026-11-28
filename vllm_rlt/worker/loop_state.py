@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -13,14 +13,11 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+    from vllm_rlt.models.base import PackedLoopState
     from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
     from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan
-
-
-class PackedLoopState(Protocol):
-    def unpack(self) -> None: ...
 
 
 @dataclass(slots=True)

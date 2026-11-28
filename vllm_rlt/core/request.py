@@ -1,11 +1,13 @@
 """Per-request loop options, carried by the upstream request lifecycle."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.exceptions import VLLMValidationError
 from vllm.v1.request import Request
+
+from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,3 +72,60 @@ class LoopRequest(Request):
         self.loop_params = LoopRequestParams.from_extra_args(
             sampling.extra_args if sampling is not None else None
         )
+
+
+@dataclass(slots=True)
+class SpanProgress:
+    start: int
+    count: int
+    depth_limit: int
+    prefill: bool
+    produces_token: bool
+    adaptive: bool
+    next_op: LoopOp | None
+    next_depth: int = 0
+    completed_depth: int = -1
+    draft_coda: bool = False
+    draft_token: int | None = None
+    input_token: int | None = None
+    tentative: bool = False
+    awaiting_coda_at: int | None = None
+    budget_skipped_at: int | None = None
+    coda_waited: bool = False
+    coda_deferrals: int = 0
+    first_span: LoopSpan | None = None
+
+
+@dataclass(slots=True)
+class RequestState:
+    request: LoopRequest
+    spans: dict[int, SpanProgress] = field(default_factory=dict)
+    known_to_worker: bool = False
+    in_flight: int = 0
+    allocated_until: int = 0
+    reclaim_at: int = 0
+    newly_allocated: tuple[list[int], ...] | None = None
+
+
+def validate_request(request: LoopRequest, layout: LoopLayout, self_speculation: bool) -> None:
+    if request.sampling_params is None or request.mm_features or request.prompt_embeds is not None:
+        raise VLLMValidationError("rlt accepts text generation requests with prompt token IDs")
+    if request.num_tokens < 1:
+        raise VLLMValidationError("rlt requires a nonempty prompt")
+    sampling = request.sampling_params
+    if sampling.prompt_logprobs is not None or sampling.prompt_logprob_token_ids is not None:
+        raise VLLMValidationError("prompt logprobs are not supported by the rlt scheduler")
+    params = request.loop_params
+    limits = (params.target_loops, params.min_loops, params.max_loops)
+    if any(limit is not None and limit > layout.num_loops for limit in limits):
+        raise VLLMValidationError(f"loop limits must be at most {layout.num_loops}")
+    if params.target_loops not in (None, layout.num_loops) and not layout.variable_depth:
+        raise VLLMValidationError("the checkpoint requires its configured fixed loop depth")
+    if not layout.early_exit and any(
+        value is not None for value in (params.exit_threshold, params.min_loops, params.max_loops)
+    ):
+        raise VLLMValidationError("the checkpoint has no adaptive exit gate")
+    if request.use_structured_output:
+        raise VLLMValidationError("structured output is not yet supported by the rlt scheduler")
+    if self_speculation and request.sampling_params.temperature != 0:
+        raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")

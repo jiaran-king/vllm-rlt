@@ -272,7 +272,7 @@ def test_prefill_and_decode_can_catch_up_before_a_shared_core(scheduler_factory,
     scheduler.add_request(request("prompt"))
     for request_id, depth in (("ahead", 2), ("catch_up", 1), ("prompt", 1)):
         state = scheduler._states[request_id]
-        work = scheduler._reserve_span(state, 8, [])
+        work = scheduler.reservation.reserve(scheduler, state, 8, [])
         work.next_op = LoopOp.CORE
         work.next_depth = depth
         work.completed_depth = depth - 1
@@ -1081,7 +1081,7 @@ def test_denied_growth_waits_for_a_receipt_that_frees_pages(scheduler_factory):
     # Reserve and launch the other row's final token before trying to grow
     # the blocked row. Its pages remain owned until its CODA receipt.
     owner = scheduler._states["finishing"]
-    assert scheduler._reserve_span(owner, 1, []) is not None
+    assert scheduler.reservation.reserve(scheduler, owner, 1, []) is not None
     for _ in range(2):
         plan = scheduler.schedule()
         assert list(plan.num_scheduled_tokens) == ["finishing"]
@@ -1112,8 +1112,8 @@ def test_kv_page_reuse_matches_native_allocations_and_sliding_eviction(scheduler
         scheduler.kv = KVCacheManager(
             KVCacheConfig(64, [], [group]), 64, 4, 4, enable_caching=False
         )
-        scheduler._page_sizes = {4} if fast else set()
-        scheduler._retention = {(4, 2)}
+        scheduler.reservation.page_sizes = {4} if fast else set()
+        scheduler.reservation.retention = {(4, 2)}
         req = request("r", 1, max_tokens=14)
         scheduler.add_request(req)
         trace = []
@@ -1162,7 +1162,7 @@ def test_underfilled_boundary_flushes_at_deadline_with_productive_core(scheduler
     choices = []
     for tick in range(bound + 1):
         scheduler._schedule_step = tick
-        choices.append(scheduler._coalesced_op(ready, reserve, 4, boundary)[0])
+        choices.append(scheduler.boundary.coalesced_op(scheduler, ready, reserve, 4, boundary)[0])
     assert choices == [LoopOp.CORE] * bound + [boundary]
 
 
@@ -1196,7 +1196,10 @@ def test_partial_boundary_prices_layer_work_even_near_completion(
             produces_token=True,
         )
         ready.append((state, work))
-    assert scheduler._coalesced_op(ready, [], len(ready), LoopOp.CORE)[0] is expected
+    assert (
+        scheduler.boundary.coalesced_op(scheduler, ready, [], len(ready), LoopOp.CORE)[0]
+        is expected
+    )
 
 
 def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factory):
@@ -1217,7 +1220,7 @@ def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factor
                 draft_coda=False,
             )
             ready.append((state, work))
-        return scheduler._coalesced_op(ready, [], len(ready), LoopOp.CORE)[0]
+        return scheduler.boundary.coalesced_op(scheduler, ready, [], len(ready), LoopOp.CORE)[0]
 
     assert choose(1) is LoopOp.CORE
     assert choose(2) is LoopOp.CODA
@@ -1225,8 +1228,8 @@ def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factor
 
 def test_state_slots_price_coalescing_as_homogeneous(scheduler_factory):
     scheduler = scheduler_factory(coalesce=True, compact=True, decode_state_slots=True)
-    assert not scheduler._coalesce_mixed
-    assert scheduler._split_interval == 2 * scheduler.layout.num_loops
+    assert not scheduler.boundary.mixed
+    assert scheduler.boundary.split_interval == 2 * scheduler.layout.num_loops
 
 
 def test_coalescing_rejects_conflicting_token_policies(scheduler_factory):
@@ -1275,7 +1278,7 @@ def test_failed_decode_page_growth_runs_an_already_reserved_core(scheduler_facto
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     owner = scheduler._states["owner"]
-    work = scheduler._reserve_span(owner, 1, [])
+    work = scheduler.reservation.reserve(scheduler, owner, 1, [])
     prelude = scheduler._make_span(owner.request, work, LoopOp.PRELUDE)
     scheduler._advance(work, LoopOp.PRELUDE, prelude, exited=False)
     pool = scheduler.kv.block_pool
