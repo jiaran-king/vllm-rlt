@@ -1,13 +1,20 @@
 """Execute loop steps through the existing MRv2 worker and input builders."""
 
 from collections import defaultdict, deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from itertools import repeat
 
+import numpy as np
 import torch
 from vllm import envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.models.inkling.nvidia.ops.sconv import sconv_seq_metadata
+from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
+from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
+from vllm.triton_utils import triton
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -18,9 +25,114 @@ from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 from vllm_rlt.worker.loop_state import LoopExecution, PreparedBatch, loop_execution
-from vllm_rlt.worker.ordinary_inputs import OrdinaryInputBuilder
+from vllm_rlt.worker.ordinary_inputs import OrdinaryInputBuilder, _prepare_rows
 
 logger = init_logger("vllm.rlt.loop_model_runner")
+
+
+@dataclass(slots=True)
+class _DecodeCohort:
+    prepared: PreparedBatch
+    metadata_source: dict | None = None
+    attention_groups: tuple = ()
+    conv_groups: tuple = ()
+
+    def refresh_metadata(self, batch):
+        metadata = self.prepared.metadata
+        if metadata is None:
+            return None
+        if self.metadata_source is not metadata:
+            # These Inkling builders borrow the runner's stable GPU buffers.
+            # FA3 schedules and other backends can own per-batch temporaries.
+            unique = {id(value): value for value in metadata.values()}.values()
+            if not all(
+                type(m) is InklingSconvMetadata
+                or (
+                    type(m) is Inkling2AttentionMetadata
+                    and m.scheduler_metadata is None
+                    and m.mm_prefix_query_range_tensor is None
+                    and m.rswa_prefix_lens is None
+                )
+                for m in unique
+            ):
+                return None
+            self.metadata_source = metadata
+            self.attention_groups = tuple(m for m in unique if type(m) is Inkling2AttentionMetadata)
+            self.conv_groups = tuple(
+                {
+                    (m.seq_idx.data_ptr(), m.query_start.data_ptr()): m
+                    for m in unique
+                    if type(m) is InklingSconvMetadata
+                }.values()
+            )
+        lengths = batch.seq_lens_cpu_upper_bound.numpy()
+        max_length = int(lengths.max())
+        for group in self.attention_groups:
+            group.seq_lens_cpu = lengths[: len(group.seq_lens_cpu)]
+            group.max_seq_len = max_length
+        for group in self.conv_groups:
+            sconv_seq_metadata(
+                batch.query_start_loc,
+                batch.num_reqs,
+                batch.num_tokens,
+                group.seq_idx,
+                group.query_start,
+                len(group.seq_idx),
+            )
+        return metadata
+
+    def refresh_inputs(self, builder, state):
+        # Row IDs and slot order match. Re-run the same ordinary-input kernel
+        # on the current device token and KV state, using immutable GPU indices
+        # and the one-token prefix sums already owned by the builder.
+        batch = self.prepared.inputs
+        buf, req, tables = builder.buffers, builder.requests, builder.block_tables
+        n, padded = batch.num_reqs, batch.num_tokens_after_padding
+        groups = tables.num_kv_cache_groups
+        tile = 256
+        _prepare_rows[(n + 1, triton.cdiv(max(1, padded - n), tile))](
+            batch.idx_mapping,
+            builder.logit_counts,
+            req.num_computed_tokens.gpu,
+            req.prefill_len.gpu,
+            req.all_token_ids.gpu,
+            req.last_sampled_tokens,
+            req.next_prefill_tokens,
+            buf.input_ids,
+            buf.positions,
+            buf.seq_lens,
+            buf.query_start_loc,
+            builder.logit_rows,
+            buf.is_padding,
+            tables.block_table_ptrs,
+            tables.block_table_strides,
+            tables.block_sizes_tensor,
+            tables.slot_mapping_enabled,
+            tables.slot_mappings,
+            n,
+            padded,
+            n,
+            buf.max_num_reqs,
+            req.all_token_ids.gpu.stride(0),
+            req.next_prefill_tokens.stride(0),
+            req.next_prefill_tokens.shape[0],
+            triton.next_power_of_2(req.next_prefill_tokens.shape[0]),
+            triton.next_power_of_2(buf.max_num_reqs + 1),
+            tile,
+            groups,
+            triton.next_power_of_2(groups),
+            tables.slot_mappings.stride(0),
+            tables.slot_mappings.shape[1],
+            PAD_SLOT_ID,
+        )
+        computed = req.num_computed_tokens_np[state.idx_mapping_np]
+        lengths = np.zeros(batch.num_reqs_after_padding, dtype=np.int32)
+        np.add(computed, 1, out=lengths[:n])
+        return replace(
+            batch,
+            num_computed_tokens_np=computed,
+            seq_lens_cpu_upper_bound=torch.from_numpy(lengths),
+        )
 
 
 class LoopModelRunner(GPUModelRunner):
@@ -35,6 +147,8 @@ class LoopModelRunner(GPUModelRunner):
         self._draft_states: dict[str, dict[int, object]] = {}
         self._loop_completion: ModelRunnerOutput | None = None
         self._prepared_batch: PreparedBatch | None = None
+        self._decode_cohorts: dict[tuple, _DecodeCohort] = {}
+        self._cohort_limit = 2 * LoopLayout.from_model_config(self.model_config).num_loops + 2
         self._uva_capacity = max(2, vllm_config.max_concurrent_batches)
         self._uva_pending: deque[torch.cuda.Event] = deque()
         self._uva_current: torch.cuda.Event | None = None
@@ -87,6 +201,7 @@ class LoopModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only=False):
         self._clear_prepared_batch()
+        self._decode_cohorts.clear()
         if not self._needs_loop_graph_capture():
             return super().capture_model(profile_only=profile_only)
         memory = 0
@@ -182,19 +297,21 @@ class LoopModelRunner(GPUModelRunner):
                     uniform_token_count=1 if mode is CUDAGraphMode.FULL else None,
                     max_query_len=1 if mode is CUDAGraphMode.FULL else None,
                 )
+        if rows is not None:
+            by_id = {span.request_id: span for span in step.spans}
+            step.ordered = tuple(by_id[row[0]] for row in rows)
         prepared = self._prepared_batch
         if (
             rows is not None
             and prepared is not None
             and (prepared.rows == rows and prepared.descriptor == batch_desc)
         ):
-            by_id = {span.request_id: span for span in step.spans}
-            step.ordered = tuple(by_id[req_id] for req_id in prepared.inputs.req_ids)
             step.prepared_batch = prepared
             return prepared.inputs
 
         self._clear_prepared_batch()
         prepare_decode_slots = False
+        cohort = cohort_key = None
         if (
             rows is not None
             and getattr(self, "_early_uva_release", False)
@@ -216,12 +333,22 @@ class LoopModelRunner(GPUModelRunner):
                 and self.block_tables.cp_size == 1
                 and self.block_tables.num_kv_cache_groups > 0
             )
-            batch = builder.prepare(
-                scheduler_output,
-                batch_req_state,
-                batch_desc,
-                prepare_decode_slots=prepare_decode_slots,
-            )
+            if prepare_decode_slots and not envs.VLLM_BATCH_INVARIANT:
+                cohort_key = (tuple(batch_req_state.req_ids), batch_desc)
+                cohort = self._decode_cohorts.get(cohort_key)
+                if cohort is not None and not np.array_equal(
+                    cohort.prepared.inputs.idx_mapping_np, batch_req_state.idx_mapping_np
+                ):
+                    cohort = None
+            if cohort is not None:
+                batch = cohort.refresh_inputs(builder, batch_req_state)
+            else:
+                batch = builder.prepare(
+                    scheduler_output,
+                    batch_req_state,
+                    batch_desc,
+                    prepare_decode_slots=prepare_decode_slots,
+                )
         else:
             batch = super().prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
@@ -234,8 +361,22 @@ class LoopModelRunner(GPUModelRunner):
             if rows is not None
             else None
         )
+        if cohort_key is not None:
+            prepared = self._prepared_batch
+            assert prepared is not None
+            if cohort is None:
+                if len(self._decode_cohorts) >= self._cohort_limit:
+                    del self._decode_cohorts[next(iter(self._decode_cohorts))]
+                self._decode_cohorts[cohort_key] = _DecodeCohort(prepared)
+            else:
+                prepared.metadata = cohort.refresh_metadata(batch)
+                if prepared.metadata is not None:
+                    prepared.metadata_layout = cohort.prepared.metadata_layout
+                cohort.prepared = prepared
         if step is not None:
             step.prepared_batch = self._prepared_batch
+            if rows is not None:
+                return batch
             by_id = defaultdict(list)
             for span in step.spans:
                 by_id[span.request_id].append(span)
@@ -291,18 +432,35 @@ class LoopModelRunner(GPUModelRunner):
         # Match them before reusing both its input batch and downstream metadata.
         by_id = {span.request_id: span for span in step.spans}
         computed_tokens = self.req_states.num_computed_tokens_np
+        ordered = tuple(by_id[request_id] for request_id in batch_req_state.req_ids)
+        if (
+            not batch_req_state.has_prefill
+            and batch_req_state.num_tokens == len(ordered)
+            and isinstance(computed_tokens, np.ndarray)
+        ):
+            slots = batch_req_state.idx_mapping_np
+            starts = computed_tokens[slots].tolist()
+            if any(
+                span.token_start != start or span.token_count != 1
+                for span, start in zip(ordered, starts)
+            ):
+                return None
+            return tuple(
+                zip(batch_req_state.req_ids, slots.tolist(), starts, repeat(1), repeat(False))
+            )
         rows = []
-        for req_id, slot, count, prefilling in zip(
-            batch_req_state.req_ids,
+        for span, slot, count, prefilling in zip(
+            ordered,
             batch_req_state.idx_mapping_np,
             batch_req_state.num_scheduled_tokens,
             batch_req_state.is_prefilling_np,
             strict=True,
         ):
-            span = by_id[req_id]
             if span.token_start != computed_tokens[slot] or span.token_count != count:
                 return None
-            rows.append((req_id, int(slot), span.token_start, span.token_count, bool(prefilling)))
+            rows.append(
+                (span.request_id, int(slot), span.token_start, span.token_count, bool(prefilling))
+            )
         return tuple(rows)
 
     def prepare_attn(self, input_batch):
@@ -364,6 +522,7 @@ class LoopModelRunner(GPUModelRunner):
     def execute_model(self, scheduler_output, *args, **kwargs):
         if not isinstance(scheduler_output, LoopSchedulerOutput) or kwargs.get("dummy_run"):
             self._clear_prepared_batch()
+            self._decode_cohorts.clear()
             return self._submit_forward(scheduler_output, *args, **kwargs)
 
         if (
@@ -379,6 +538,12 @@ class LoopModelRunner(GPUModelRunner):
             )
         ):
             self._clear_prepared_batch()
+        if (
+            scheduler_output.finished_req_ids
+            or scheduler_output.preempted_req_ids
+            or scheduler_output.scheduled_new_reqs
+        ):
+            self._decode_cohorts.clear()
         for request_id in scheduler_output.finished_req_ids:
             self._loop_states.pop(request_id, None)
             self._draft_states.pop(request_id, None)

@@ -21,6 +21,7 @@ class LoopRuntimeConfig:
     batch_decode_coda: bool = False
     finish_decode_token: bool = False
     silu_and_mul: bool = False
+    coalesce_boundaries: bool = False
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":

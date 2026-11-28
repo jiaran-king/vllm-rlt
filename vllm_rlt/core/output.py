@@ -15,6 +15,8 @@ class LoopSchedulerOutput(SchedulerOutput):
     spans: tuple[LoopSpan, ...] = ()
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
+    step_id: int = 0
+
     @classmethod
     def for_step(cls, op: LoopOp, spans: Iterable[LoopSpan]) -> "LoopSchedulerOutput":
         output = cls.make_empty()

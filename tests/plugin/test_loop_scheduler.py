@@ -27,6 +27,8 @@ def scheduler_factory():
         batch_decode_coda=False,
         long_prefill_token_threshold=0,
         finish_decode_token=False,
+        coalesce=False,
+        compact=False,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True}
@@ -50,6 +52,9 @@ def scheduler_factory():
                 "rlt_async_prefill_lookahead": prefill_lookahead,
                 "rlt_batch_decode_coda": batch_decode_coda,
                 "rlt_finish_decode_token": finish_decode_token,
+                "rlt_coalesce_boundaries": coalesce,
+                "rlt_mixed_core": compact,
+                "rlt_compact_mixed_core": compact,
             },
         )
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
@@ -666,3 +671,191 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
     else:
         assert following.discarded_states == {"a": (4,)}
         assert following.op is LoopOp.PRELUDE and following.spans[0].input_token is None
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+@pytest.mark.parametrize("compact", (False, True))
+def test_coalesced_boundaries_lap_and_bound_waits(scheduler_factory, async_scheduling, compact):
+    from collections import Counter
+
+    scheduler = scheduler_factory(async_scheduling, coalesce=True, compact=compact)
+    depths = (1, 2, 3, 3)
+    reqs = [request(str(i), depth, max_tokens=24) for i, depth in enumerate(depths)]
+    for req in reqs:
+        scheduler.add_request(req)
+    boundary_wait = Counter()
+    finishes, sizes, mixed = {}, [], False
+    for tick in range(200):
+        ready = {
+            req_id: next(iter(st.spans.values()), None) for req_id, st in scheduler._states.items()
+        }
+        plan = scheduler.schedule()
+        assert plan.op is not None
+        if plan.op is LoopOp.CORE:
+            mixed |= len({span.depth for span in plan.spans}) > 1
+        if plan.op is LoopOp.CODA:
+            sizes.append(len(plan.spans))
+        for req in reqs:
+            work = ready.get(req.request_id)
+            if (
+                work
+                and work.next_op is LoopOp.CODA
+                and req.request_id not in plan.num_scheduled_tokens
+            ):
+                boundary_wait[req.request_id] += 1
+                assert boundary_wait[req.request_id] <= 2 * scheduler.layout.num_loops + 2
+            else:
+                boundary_wait[req.request_id] = 0
+        complete(scheduler, plan)
+        for req in reqs:
+            if req.is_finished():
+                finishes.setdefault(req.request_id, tick)
+        if len(finishes) == 4:
+            break
+    assert len(finishes) == 4 and all(req.num_output_tokens == 24 for req in reqs)
+    assert 2 in sizes and sizes.count(4) > sizes.count(2)
+    assert max(finishes[str(i)] for i in (0, 1)) < min(finishes[str(i)] for i in (2, 3))
+    assert mixed == compact
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_coalescing_single_request_never_waits(scheduler_factory, async_scheduling):
+    scheduler = scheduler_factory(async_scheduling, coalesce=True)
+    req = request("single", 1)
+    scheduler.add_request(req)
+    ops = []
+    while not req.is_finished():
+        plan = scheduler.schedule()
+        assert plan.spans
+        ops.append(plan.op)
+        complete(scheduler, plan)
+    assert ops == (
+        [LoopOp.PRELUDE]
+        + [LoopOp.CORE] * 3
+        + [LoopOp.CODA]
+        + [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA] * 2
+    )
+
+
+def test_coalesced_decode_admits_and_finishes_chunked_prefill(scheduler_factory):
+    scheduler = scheduler_factory(coalesce=True, long_prefill_token_threshold=6)
+    decodes = [request(str(i), d, max_tokens=12) for i, d in enumerate((1, 2, 3))]
+    for req in decodes:
+        scheduler.add_request(req)
+    for _ in range(6):
+        complete(scheduler, scheduler.schedule())
+    prompt = request("late", 1, prompt=[4] * 18, max_tokens=1)
+    scheduler.add_request(prompt)
+    mixed = False
+    chunks = []
+    for _ in range(30):
+        plan = scheduler.schedule()
+        if plan.op is LoopOp.PRELUDE and "late" in plan.num_scheduled_tokens:
+            chunks.append(plan.num_scheduled_tokens["late"])
+            mixed |= any(not span.prefill for span in plan.spans)
+        complete(scheduler, plan)
+        if prompt.is_finished():
+            break
+    assert prompt.is_finished() and mixed and chunks == [6, 6, 6]
+    assert all(not req.is_finished() for req in decodes)
+
+
+def test_step_ids_survive_copied_plans_and_empty_polls(scheduler_factory):
+    from dataclasses import replace
+
+    scheduler = scheduler_factory(async_scheduling=True)
+    scheduler.add_request(request("a"))
+    plans = [scheduler.schedule() for _ in range(5)]
+    empty = scheduler.schedule()
+    assert empty.op is None
+    assert [plan.step_id for plan in [*plans, empty]] == list(range(1, 7))
+    assert set(scheduler._in_flight) == {plan.step_id for plan in plans}
+    for plan in plans:
+        complete(scheduler, replace(plan))
+    assert not scheduler._in_flight and scheduler._states["a"].request.num_computed_tokens == 3
+
+
+def test_explicit_full_depth_can_replay_but_shallow_history_cannot(scheduler_factory):
+    scheduler = scheduler_factory()
+    for depth in (1, 3):
+        scheduler.add_request(request(str(depth), loops=depth))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    assert not scheduler._can_replay(scheduler._states["1"].request)
+    assert scheduler._can_replay(scheduler._states["3"].request)
+
+
+def test_kv_page_reuse_matches_native_allocations_and_sliding_eviction(scheduler_factory):
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+    # Run an actual sliding-window manager; compare all block IDs, including
+    # null pages, and the free-block count after every operation.
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    group = KVCacheGroup.from_layers(
+        {"swa": SlidingWindowManager.layer_config(spec, sliding_window=3)}
+    )
+
+    def execute(fast):
+        scheduler = scheduler_factory(async_scheduling=True)
+        scheduler.kv = KVCacheManager(
+            KVCacheConfig(64, [], [group]), 64, 4, 4, enable_caching=False
+        )
+        scheduler._page_sizes = {4} if fast else set()
+        scheduler._retention = {(4, 2)}
+        req = request("r", 1, max_tokens=14)
+        scheduler.add_request(req)
+        trace = []
+        while not req.is_finished():
+            plan = scheduler.schedule()
+            trace.append(
+                (
+                    plan.op,
+                    scheduler.kv.get_block_ids("r"),
+                    scheduler.kv.block_pool.get_num_free_blocks(),
+                )
+            )
+            complete(scheduler, plan)
+        return trace
+
+    assert execute(True) == execute(False)
+
+
+@pytest.mark.parametrize("boundary", [LoopOp.CODA, LoopOp.PRELUDE])
+def test_underfilled_boundary_flushes_at_deadline_with_productive_core(scheduler_factory, boundary):
+    scheduler = scheduler_factory(coalesce=True)
+    # The long-lived competitor represents successive ready CORE cohorts.
+    decode = SimpleNamespace(
+        prefill=False,
+        produces_token=True,
+        next_depth=1,
+        next_op=LoopOp.CORE,
+        budget_skipped_at=None,
+    )
+    near = SimpleNamespace(
+        prefill=False,
+        produces_token=True,
+        draft_coda=False,
+        next_depth=0,
+        next_op=LoopOp.CODA,
+        budget_skipped_at=None,
+    )
+    state = SimpleNamespace(request=SimpleNamespace(num_computed_tokens=16, num_prompt_tokens=8))
+    ready = [(state, decode)] * 3
+    reserve = []
+    if boundary is LoopOp.CODA:
+        ready.append((state, near))
+    else:
+        reserve.append(state)
+    bound = 2 * scheduler.layout.num_loops + 2
+    choices = []
+    for tick in range(bound + 1):
+        scheduler._schedule_step = tick
+        choices.append(scheduler._coalesced_op(ready, reserve, 4, boundary)[0])
+    assert choices == [LoopOp.CORE] * bound + [boundary]
+
+
+def test_coalescing_rejects_conflicting_token_policies(scheduler_factory):
+    with pytest.raises(ValueError, match="rlt_coalesce_boundaries"):
+        scheduler_factory(coalesce=True, finish_decode_token=True)
