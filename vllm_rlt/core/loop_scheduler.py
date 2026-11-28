@@ -44,6 +44,7 @@ class _SpanProgress:
     budget_skipped_at: int | None = None
     coda_waited: bool = False
     coda_deferrals: int = 0
+    first_span: LoopSpan | None = None
 
 
 @dataclass(slots=True)
@@ -159,6 +160,7 @@ class LoopScheduler(SchedulerInterface):
         )
         self._states: dict[str, _RequestState] = {}
         self._schedule_step = 0
+        self._decode_frame = None
         self._in_flight: dict[int, list[_Submission]] = {}
         self._finished: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
@@ -180,6 +182,7 @@ class LoopScheduler(SchedulerInterface):
                 )
             )
             return
+        self._decode_frame = None
         self._states[request.request_id] = _RequestState(request)
 
     def _validate_request(self, request: LoopRequest) -> None:
@@ -215,18 +218,63 @@ class LoopScheduler(SchedulerInterface):
         if self.self_speculation and request.sampling_params.temperature != 0:
             raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")
 
+    def _new_output(self, op):
+        output = LoopSchedulerOutput.make_empty()
+        output.op, output.step_id = op, self._schedule_step
+        output.finished_req_ids, self._finished = self._finished, set()
+        output.discarded_states, self._discarded_states = self._discarded_states, {}
+        return output
+
+    def _continue_decode_frame(self):
+        rows, ids, starts, output_counts = self._decode_frame
+        first = rows[0][1]
+        op, depth = first.next_op, first.next_depth
+        if op is None or not all(
+            work.next_op is op and (op is LoopOp.CODA or work.next_depth == depth)
+            for _, work in rows
+        ):
+            self._decode_frame = None
+            return None
+        # Between the first ordinary CORE and its CODA no row can commit a
+        # token or acquire KV pages. Worker deltas remain independent per plan.
+        output = self._new_output(op)
+        n = len(ids)
+        output.num_scheduled_tokens = dict.fromkeys(ids, 1)
+        output.total_num_scheduled_tokens = n
+        output.scheduled_cached_reqs = CachedRequestData(
+            req_ids=ids.copy(),
+            new_token_ids=[],
+            new_block_ids=[None] * n,
+            num_computed_tokens=starts.copy(),
+            num_output_tokens=output_counts.copy(),
+        )
+        output.iteration_details = IterationDetails(num_decode_requests=n, num_decode_tokens=n)
+        spans, receipts = [], []
+        for state, work in rows:
+            span = self._make_span(state.request, work, op)
+            state.in_flight += 1
+            receipts.append((state, work, span, self._on_submit(state, work, op, span)))
+            spans.append(span)
+        output.spans = tuple(spans)
+        self._in_flight[output.step_id] = receipts
+        if op is LoopOp.CODA:
+            self._decode_frame = None
+            if self.coalesce_boundaries:
+                self._full_codas = min(self._split_interval, self._full_codas + 1)
+        return output
+
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._schedule_step += 1
+        if self._decode_frame is not None:
+            output = self._continue_decode_frame()
+            if output is not None:
+                return output
         if self._ordinary:
             selected, selected_op = self._select_ordinary(throttle_prefills)
         else:
             selected, selected_op = self._select_spans(throttle_prefills)
-        output = LoopSchedulerOutput.make_empty()
-        output.op = selected_op
+        output = self._new_output(selected_op)
         output.spans = tuple(span for _, span in selected)
-        output.step_id = self._schedule_step
-        output.finished_req_ids, self._finished = self._finished, set()
-        output.discarded_states, self._discarded_states = self._discarded_states, {}
         cached = output.scheduled_cached_reqs
         context_requests = 0
         context_tokens = 0
@@ -319,6 +367,13 @@ class LoopScheduler(SchedulerInterface):
                     self._boundary_since.clear()
                     if op is LoopOp.CODA:
                         self._full_codas = min(self._split_interval, self._full_codas + 1)
+                if op is LoopOp.CORE:
+                    self._decode_frame = (
+                        ready,
+                        [s.request.request_id for s, _ in ready],
+                        [item.start for _, item in ready],
+                        [s.request.num_output_tokens for s, _ in ready],
+                    )
                 return [(st, self._make_span(st.request, item, op)) for st, item in ready], op
 
         first = None
@@ -688,6 +743,26 @@ class LoopScheduler(SchedulerInterface):
 
     def _make_span(self, request, work, op):
         last_core = op is LoopOp.CORE and work.next_depth + 1 == work.depth_limit
+        if self._ordinary:
+            if (
+                op is LoopOp.CORE
+                and work.next_depth == 0
+                and not last_core
+                and work.first_span is not None
+            ):
+                return work.first_span
+            span = LoopSpan(
+                request.request_id,
+                work.start,
+                work.count,
+                work.next_depth,
+                work.prefill,
+                last_core,
+                op is LoopOp.CODA and work.produces_token,
+            )
+            if op is LoopOp.PRELUDE:
+                work.first_span = span
+            return span
         return LoopSpan(
             request.request_id,
             work.start,
@@ -846,6 +921,7 @@ class LoopScheduler(SchedulerInterface):
         )
 
     def _preempt(self, state):
+        self._decode_frame = None
         request = state.request
         self.kv.free(request)
         if state.known_to_worker:
@@ -1042,6 +1118,7 @@ class LoopScheduler(SchedulerInterface):
             self._finished_by_client[request.client_index].add(request.request_id)
 
     def finish_requests(self, request_ids: str | Iterable[str] | None, finished_status):
+        self._decode_frame = None
         if request_ids is None:
             request_ids = tuple(self._states)
         elif isinstance(request_ids, str):
@@ -1069,6 +1146,7 @@ class LoopScheduler(SchedulerInterface):
         return self._pause_state
 
     def set_pause_state(self, pause_state):
+        self._decode_frame = None
         self._pause_state = pause_state
 
     def reset_prefix_cache(self, reset_running_requests=False, reset_connector=False):
@@ -1116,6 +1194,7 @@ class LoopScheduler(SchedulerInterface):
         pass
 
     def shutdown(self):
+        self._decode_frame = None
         for state in self._states.values():
             self.kv.free(state.request)
         self._states.clear()

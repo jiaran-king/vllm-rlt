@@ -859,3 +859,36 @@ def test_underfilled_boundary_flushes_at_deadline_with_productive_core(scheduler
 def test_coalescing_rejects_conflicting_token_policies(scheduler_factory):
     with pytest.raises(ValueError, match="rlt_coalesce_boundaries"):
         scheduler_factory(coalesce=True, finish_decode_token=True)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_decode_frame_keeps_plan_deltas_independent_and_honors_pause_and_abort(
+    scheduler_factory, asynchronous
+):
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(asynchronous, finish_decode_token=True)
+    for req_id in ("left", "right"):
+        scheduler.add_request(request(req_id, 3, max_tokens=4))
+    for _ in range(6):
+        complete(scheduler, scheduler.schedule())
+    first = scheduler.schedule()
+    assert first.op is LoopOp.CORE and first.spans[0].depth == 0
+    complete(scheduler, first)
+    second = scheduler.schedule()
+    assert second.spans[0].depth == 1 and second.step_id == first.step_id + 1
+    assert second.num_scheduled_tokens == first.num_scheduled_tokens == {"left": 1, "right": 1}
+    assert second.iteration_details == first.iteration_details
+    assert second.scheduled_cached_reqs.num_computed_tokens == [3, 3]
+    assert second.scheduled_cached_reqs.num_output_tokens == [1, 1]
+    assert second.scheduled_cached_reqs.new_block_ids == [None, None]
+    assert second.scheduled_cached_reqs.req_ids is not first.scheduled_cached_reqs.req_ids
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert not scheduler.schedule().spans
+    scheduler.finish_requests("left", RequestStatus.FINISHED_ABORTED)
+    complete(scheduler, second)
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    last = scheduler.schedule()
+    assert [(s.request_id, s.depth) for s in last.spans] == [("right", 2)]
+    assert last.finished_req_ids == {"left"}
