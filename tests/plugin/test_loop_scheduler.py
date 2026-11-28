@@ -29,13 +29,25 @@ def scheduler_factory():
         finish_decode_token=False,
         coalesce=False,
         compact=False,
+        core_layers=12,
+        capture_sizes=(),
     ):
         text = SimpleNamespace(
-            model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True}
+            model_type="inkling2_model",
+            num_loop_passes=3,
+            num_hidden_layers=24,
+            loop_config={"is_varloop": True, "core_start": 6, "core_end": 6 + core_layers},
         )
         if ouro:
             text = SimpleNamespace(model_type="ouro", total_ut_steps=4)
         config = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                prefill_cudagraph_capture_token_sizes=capture_sizes,
+                decode_cudagraph_capture_request_sizes=(1, 2, 4),
+                max_cudagraph_capture_size=max(capture_sizes, default=0),
+                max_decode_cudagraph_capture_tokens=4,
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
             scheduler_config=SimpleNamespace(
                 max_num_seqs=4,
                 max_num_batched_tokens=16,
@@ -679,7 +691,8 @@ def test_coalesced_boundaries_lap_and_bound_waits(scheduler_factory, async_sched
     from collections import Counter
 
     scheduler = scheduler_factory(async_scheduling, coalesce=True, compact=compact)
-    depths = (1, 2, 3, 3)
+    # The compact policy needs enough unused CORE work to pay for splitting.
+    depths = (1, 1, 2, 3) if compact else (1, 2, 3, 3)
     reqs = [request(str(i), depth, max_tokens=24) for i, depth in enumerate(depths)]
     for req in reqs:
         scheduler.add_request(req)
@@ -713,8 +726,13 @@ def test_coalesced_boundaries_lap_and_bound_waits(scheduler_factory, async_sched
         if len(finishes) == 4:
             break
     assert len(finishes) == 4 and all(req.num_output_tokens == 24 for req in reqs)
-    assert 2 in sizes and sizes.count(4) > sizes.count(2)
-    assert max(finishes[str(i)] for i in (0, 1)) < min(finishes[str(i)] for i in (2, 3))
+    if compact:
+        assert 3 in sizes
+    else:
+        assert 2 in sizes and sizes.count(4) > sizes.count(2)
+    assert max(finishes[str(i)] for i, d in enumerate(depths) if d < 3) < min(
+        finishes[str(i)] for i, d in enumerate(depths) if d == 3
+    )
     assert mixed == compact
 
 
@@ -735,6 +753,21 @@ def test_coalescing_single_request_never_waits(scheduler_factory, async_scheduli
         + [LoopOp.CODA]
         + [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA] * 2
     )
+
+
+def test_compact_boundaries_keep_a_deep_cohort_together_through_its_last_token(scheduler_factory):
+    scheduler = scheduler_factory(coalesce=True, compact=True)
+    requests = [request(str(i), depth, max_tokens=8) for i, depth in enumerate((1, 2, 3, 3))]
+    for req in requests:
+        scheduler.add_request(req)
+    codas = 0
+    for _ in range(40):
+        plan = scheduler.schedule()
+        if plan.op is LoopOp.CODA:
+            assert {span.request_id for span in plan.spans} == {req.request_id for req in requests}
+            codas += 1
+        complete(scheduler, plan)
+    assert codas == 8 and all(req.is_finished() for req in requests)
 
 
 @pytest.mark.parametrize("compact", (False, True))
@@ -761,6 +794,93 @@ def test_coalesced_decode_admits_and_finishes_chunked_prefill(scheduler_factory,
             break
     assert prompt.is_finished() and mixed and chunks == [6, 6, 6]
     assert all(not req.is_finished() for req in decodes)
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+@pytest.mark.parametrize("coalesce", (False, True))
+def test_arriving_prompt_joins_after_the_current_chunks_core_passes(
+    scheduler_factory, async_scheduling, coalesce
+):
+    scheduler = scheduler_factory(
+        async_scheduling, finish_decode_token=not coalesce, coalesce=coalesce, compact=coalesce
+    )
+    decode = request("decode", 1, max_tokens=8)
+    scheduler.add_request(decode)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    prompt = request("chunked", prompt=list(range(20)), max_tokens=1)
+    scheduler.add_request(prompt)
+    prelude = scheduler.schedule()
+    assert prelude.num_scheduled_tokens == {"decode": 1, "chunked": 15}
+    complete(scheduler, prelude)
+    first = scheduler.schedule()
+    assert first.op is LoopOp.CORE and first.num_scheduled_tokens == prelude.num_scheduled_tokens
+    complete(scheduler, first)
+
+    late = request("late", prompt=list(range(7)), max_tokens=1)
+    scheduler.add_request(late)
+    for depth in (1, 2):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE
+        assert [(s.request_id, s.depth) for s in plan.spans] == [("chunked", depth)]
+        complete(scheduler, plan)
+    coda = scheduler.schedule()
+    assert coda.op is LoopOp.CODA and coda.num_scheduled_tokens == prelude.num_scheduled_tokens
+    complete(scheduler, coda)
+    refill = scheduler.schedule()
+    assert refill.op is LoopOp.PRELUDE
+    assert refill.num_scheduled_tokens == {"decode": 1, "chunked": 5, "late": 7}
+    complete(scheduler, refill)
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    assert prompt.is_finished() and late.is_finished() and not decode.is_finished()
+
+
+@pytest.mark.parametrize("coalesce", (False, True))
+@pytest.mark.parametrize(("sizes", "separate"), [((1, 2, 4, 8, 16), True), ((2, 8, 10), False)])
+def test_staggered_prompts_charge_only_extra_padded_rows(
+    scheduler_factory, coalesce, sizes, separate
+):
+    scheduler = scheduler_factory(
+        True,
+        finish_decode_token=not coalesce,
+        coalesce=coalesce,
+        compact=coalesce,
+        capture_sizes=sizes,
+    )
+    for i in range(2):
+        scheduler.add_request(request(str(i), 3, max_tokens=8))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    scheduler.add_request(request("first", prompt=[4] * 8, max_tokens=1))
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE
+    assert plan.num_scheduled_tokens == ({"first": 8} if separate else {"first": 8, "0": 1, "1": 1})
+    complete(scheduler, plan)
+    scheduler.add_request(request("second", prompt=[4] * 8, max_tokens=1))
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    refill = scheduler.schedule()
+    assert refill.op is LoopOp.PRELUDE
+    assert refill.num_scheduled_tokens == {"0": 1, "1": 1, "second": 8}
+
+
+def test_decodes_keep_running_when_a_separate_prompt_cannot_get_pages(
+    scheduler_factory, monkeypatch
+):
+    scheduler = scheduler_factory(True, finish_decode_token=True, capture_sizes=(1, 2, 4, 8, 16))
+    scheduler.add_request(request("decode", 1, max_tokens=8))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    scheduler.add_request(request("prompt", prompt=[4] * 8, max_tokens=1))
+    allocate = scheduler.kv.allocate_slots
+
+    def no_prompt_pages(req, *args, **kwargs):
+        return None if req.request_id == "prompt" else allocate(req, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv, "allocate_slots", no_prompt_pages)
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE and plan.num_scheduled_tokens == {"decode": 1}
 
 
 def test_step_ids_survive_copied_plans_and_empty_polls(scheduler_factory):
@@ -860,40 +980,36 @@ def test_underfilled_boundary_flushes_at_deadline_with_productive_core(scheduler
 
 
 @pytest.mark.parametrize(
-    ("forward_capacity", "exits", "next_core", "credits"),
+    ("exits", "other", "outputs_left", "core_layers", "expected"),
     [
-        (4, (1, 2), 2, 18),
-        (4, (2, 2), 2, 3),
-        (4, (1, 1), 1, 3),
-        (4, (1, 1), 2, 3),
-        (4, (1, 2, 2), 2, 0),
-        (16, (1, 2), 2, 12),
+        ((1, 1, 1), (3,), 20, 12, LoopOp.CODA),
+        ((1, 1, 1), (3,), 20, 6, LoopOp.CORE),
+        ((1, 1), (3, 3), 20, 12, LoopOp.CORE),
+        ((1, 2), (3, 3), 20, 12, LoopOp.CORE),
+        ((1, 2), (3, 3), 1, 12, LoopOp.CORE),
     ],
 )
-def test_partial_decode_boundary_prices_released_rows(
-    scheduler_factory, forward_capacity, exits, next_core, credits
+def test_partial_boundary_prices_layer_work_even_near_completion(
+    scheduler_factory, exits, other, outputs_left, core_layers, expected
 ):
-    scheduler = scheduler_factory(coalesce=True, compact=True)
-    scheduler.max_num_seqs = forward_capacity
+    scheduler = scheduler_factory(coalesce=True, compact=True, core_layers=core_layers)
+    state = SimpleNamespace(
+        request=SimpleNamespace(num_output_tokens=1, max_tokens=2 + outputs_left)
+    )
     ready = []
-    for i in range(4):
-        boundary = i < len(exits)
+    for i, target in enumerate(exits + other):
+        op = LoopOp.CODA if i < len(exits) else LoopOp.CORE
         work = SimpleNamespace(
             prefill=False,
-            next_op=LoopOp.CODA if boundary else LoopOp.CORE,
-            next_depth=next_core,
-            depth_limit=exits[i] if boundary else 3,
+            next_op=op,
+            next_depth=1,
+            depth_limit=target,
             budget_skipped_at=None,
             draft_coda=False,
             produces_token=True,
         )
-        ready.append((None, work))
-
-    if credits:
-        scheduler._full_codas = credits - 1
-        assert scheduler._coalesced_op(ready, [], 4, LoopOp.CORE)[0] is LoopOp.CORE
-    scheduler._full_codas = credits
-    assert scheduler._coalesced_op(ready, [], 4, LoopOp.CORE)[0] is LoopOp.CODA
+        ready.append((state, work))
+    assert scheduler._coalesced_op(ready, [], len(ready), LoopOp.CORE)[0] is expected
 
 
 def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factory):
@@ -902,6 +1018,7 @@ def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factor
 
     def choose(completed):
         ready = []
+        state = SimpleNamespace(request=SimpleNamespace(max_tokens=128, num_output_tokens=1))
         for target in (1,) * 12 + (2,) * 5 + (3,) * 3:
             work = SimpleNamespace(
                 prefill=False,
@@ -912,7 +1029,7 @@ def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factor
                 produces_token=True,
                 draft_coda=False,
             )
-            ready.append((None, work))
+            ready.append((state, work))
         return scheduler._coalesced_op(ready, [], len(ready), LoopOp.CORE)[0]
 
     assert choose(1) is LoopOp.CORE

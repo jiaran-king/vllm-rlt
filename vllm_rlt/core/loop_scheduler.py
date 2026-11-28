@@ -1,9 +1,14 @@
 """Schedule one loop operation using vLLM's request and KV interfaces."""
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from vllm.config.compilation import (
+    decode_cudagraph_capture_max_tokens,
+    decode_cudagraph_capture_shapes,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -107,13 +112,39 @@ class LoopScheduler(SchedulerInterface):
         ):
             raise ValueError("rlt_coalesce_boundaries requires ordinary split Inkling scheduling")
         self._coalesce_mixed = options.mixed_core and options.compact_mixed_core
-        # A half-full mixed-exit boundary needs the most full CODAs to pay
-        # for its extra boundary pair and short CORE tail.
-        limit = self.layout.num_loops
-        # At most two exit variants per depth, each spanning one full loop horizon.
-        self._split_interval = 2 * limit * (limit if self._coalesce_mixed else 1)
+        if self.coalesce_boundaries and self._coalesce_mixed:
+            text = vllm_config.model_config.hf_text_config
+            self._core_layers = text.loop_config["core_end"] - text.loop_config["core_start"]
+            self._boundary_layers = text.num_hidden_layers - self._core_layers
+        self._split_interval = 2 * self.layout.num_loops
         self._boundary_since: dict[LoopOp, int] = {}
         self._full_codas = 0
+        self._prompt_sizes = ()
+        self._decode_sizes = ()
+        self._decode_due = False
+        compilation = getattr(vllm_config, "compilation_config", None)
+        if (
+            (self.finish_decode_token or self.coalesce_boundaries)
+            and compilation is not None
+            and compilation.max_cudagraph_capture_size
+            and not vllm_config.cache_config.enable_prefix_caching
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+        ):
+            self._prompt_sizes = tuple(
+                sorted(
+                    n
+                    for n in compilation.prefill_cudagraph_capture_token_sizes or ()
+                    if 0 < n <= self.max_num_batched_tokens
+                )
+            )
+            self._decode_sizes = tuple(
+                n
+                for n, _ in decode_cudagraph_capture_shapes(
+                    compilation.decode_cudagraph_capture_request_sizes or (),
+                    {1: min(self.max_num_seqs, self.max_num_batched_tokens)},
+                    decode_cudagraph_capture_max_tokens(compilation),
+                )
+            )
         if self.decode_pipeline and (
             not self.self_speculation
             or not config.async_scheduling
@@ -261,7 +292,7 @@ class LoopScheduler(SchedulerInterface):
         self._in_flight[output.step_id] = receipts
         if op is LoopOp.CODA:
             self._decode_frame = None
-            if self.coalesce_boundaries:
+            if self.coalesce_boundaries and not self._coalesce_mixed:
                 self._full_codas = min(self._split_interval, self._full_codas + 1)
         return output
 
@@ -367,7 +398,7 @@ class LoopScheduler(SchedulerInterface):
             ):
                 if self.coalesce_boundaries:
                     self._boundary_since.clear()
-                    if op is LoopOp.CODA:
+                    if op is LoopOp.CODA and not self._coalesce_mixed:
                         self._full_codas = min(self._split_interval, self._full_codas + 1)
                 if op is LoopOp.CORE:
                     self._decode_frame = (
@@ -432,9 +463,19 @@ class LoopScheduler(SchedulerInterface):
                 ):
                     work.budget_skipped_at = self._schedule_step
         if op is prelude:
+            # A decode cohort can give up one PRELUDE to avoid padding a
+            # prompt into a wider graph. It takes its turn on the next PRELUDE.
+            self._decode_due = bool(
+                self._prompt_sizes
+                and waiting
+                and reserve
+                and not selected
+                and not self._decode_due
+                and self._prefer_prompt_batch(reserve, waiting, running, budget)
+            )
             # Running allocations may preempt a later candidate. Recount only
             # when there are waiting admissions that can use the freed slot.
-            for state in reserve:
+            for state in () if self._decode_due else reserve:
                 if not budget or len(selected) == self.max_num_seqs:
                     break
                 if state.request.status == RequestStatus.RUNNING:
@@ -456,6 +497,9 @@ class LoopScheduler(SchedulerInterface):
                         running += 1
                         if not budget or len(selected) == self.max_num_seqs:
                             break
+            if self._decode_due and not selected:
+                self._decode_due = False
+                return self._select_spans(throttle_prefills)
         if selected:
             if self.coalesce_boundaries:
                 self._boundary_since.pop(op, None)
@@ -465,6 +509,31 @@ class LoopScheduler(SchedulerInterface):
             # its owner because the reservation attempt could have preempted it.
             return self._select_spans(throttle_prefills, reserved_only=True)
         return [], None
+
+    def _prefer_prompt_batch(self, reserve, waiting, running, budget):
+        if any(st.request.num_computed_tokens < st.request.num_prompt_tokens for st in reserve):
+            return False
+        seats = max(0, self.max_num_active_seqs - running)
+        prompts = waiting[:seats]
+        rows = len(reserve)
+        if not prompts or rows + len(prompts) > self.max_num_seqs:
+            return False
+        limit = self.long_prefill_token_threshold or budget
+        tokens = sum(
+            min(limit, st.request.num_tokens - st.request.num_computed_tokens) for st in prompts
+        )
+        together = bisect_left(self._prompt_sizes, tokens + rows)
+        decode = bisect_left(self._decode_sizes, rows)
+        if (
+            tokens + rows > budget
+            or together == len(self._prompt_sizes)
+            or decode == len(self._decode_sizes)
+        ):
+            return False
+        prompt = bisect_left(self._prompt_sizes, tokens)
+        return (
+            self._prompt_sizes[together] > self._prompt_sizes[prompt] + self._decode_sizes[decode]
+        )
 
     def _coalesced_op(self, ready, reserve, running, default):
         prelude, core, coda = LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA
@@ -490,7 +559,7 @@ class LoopScheduler(SchedulerInterface):
             self._boundary_since.clear()
             self._full_codas = 0
             choice = (
-                self._advance_ready_decode_core(first, ready)
+                self._advance_ready_core(first, ready)
                 if first is None or first[1].produces_token
                 else first
             )
@@ -502,9 +571,8 @@ class LoopScheduler(SchedulerInterface):
                 )
             return op, choice, depth
 
-        # A partial boundary pair pays the same fixed weight read as a CORE
-        # pass. Earn early releases with full boundary batches, then refill
-        # the released cohort before its next CORE.
+        # Bound waits for each ready boundary even while other rows keep
+        # supplying executable CORE work.
         forward_capacity = min(self.max_num_seqs, self.max_num_scheduled_tokens)
         capacity = min(running, forward_capacity)
         limit = self.layout.num_loops
@@ -517,55 +585,18 @@ class LoopScheduler(SchedulerInterface):
         due = min(self._boundary_since, key=self._boundary_since.get, default=None)
         if due is not None and self._schedule_step - self._boundary_since[due] >= 2 * limit + 2:
             return due, None, None
-        interval = self._split_interval
-        if self._coalesce_mixed and codas:
-            n = len(codas)
-            common_exit = all(work.depth_limit == codas[0][1].depth_limit for _, work in codas)
-            interval = limit if common_exit else (2 * limit * capacity + n - 1) // n
-            # With more than half the slots free, new arrivals already have room.
-            # Keep the low-occupancy boundary cadence for their first tokens.
-            if cores and 2 * capacity >= forward_capacity and n < capacity <= 2 * n:
-                # More requests may be admitted than one forward can hold.
-                # Price only the rows that could join this physical batch.
-                refill_cores = cores[: capacity - n] if len(cores) > capacity - n else cores
-                targets = [work.depth_limit for _, work in codas]
-                targets.extend(work.depth_limit for _, work in refill_cores)
-                refill = len(targets)
-                peak = max(targets) if refill == capacity else limit
-                depths = sum(targets) + (capacity - refill) * peak
-                savings = peak * capacity - depths
-                # Cross-multiply N/n + sum(D_i)/refill versus 1 + peak.
-                margin = (1 + peak) * n * refill - capacity * refill - n * depths
-                if savings >= capacity and margin >= 0:
-                    # Value the rows one CORE away from CODA by the token they
-                    # release and the passes their next token can save.
-                    joining = sum(
-                        1 + peak - work.depth_limit
-                        for _, work in refill_cores
-                        if work.next_depth + 1 == work.depth_limit
-                    )
-                    if joining * depths <= n * n:
-                        if margin:
-                            interval = 0
-                        else:
-                            remaining = sum(
-                                work.depth_limit - work.next_depth for _, work in refill_cores
-                            )
-                            # A cost-neutral split must also repay both boundary
-                            # dispatches over a full recurrent token horizon.
-                            interval = max(limit, (capacity + remaining - 1) // remaining)
-                elif not common_exit and savings > 0:
-                    interval = min(
-                        self._split_interval, (interval * depths + savings - 1) // savings
-                    )
-        if codas and (
-            len(codas) >= capacity or (len(codas) * 2 >= capacity and self._full_codas >= interval)
-        ):
-            if len(codas) >= capacity:
+        if len(codas) >= capacity:
+            if not self._coalesce_mixed:
                 self._full_codas = min(self._split_interval, self._full_codas + 1)
-            else:
-                self._full_codas = 0
             return coda, None, None
+        if codas and cores and 2 * len(codas) >= capacity:
+            if self._coalesce_mixed:
+                release = self._release_mixed_coda(codas, cores, capacity)
+            else:
+                release = self._full_codas >= self._split_interval
+            if release:
+                self._full_codas = 0
+                return coda, None, None
         if reserve and len(reserve) * 2 >= capacity:
             return prelude, None, None
         if cores:
@@ -574,6 +605,23 @@ class LoopScheduler(SchedulerInterface):
         if codas:
             return coda, None, None
         return default, None, None
+
+    def _release_mixed_coda(self, codas, cores, capacity):
+        exits = len(codas)
+        refill = cores[: capacity - exits]
+        depths = [work.depth_limit for _, work in (*codas, *refill)]
+        peak = max(depths) if len(depths) == capacity else self.layout.num_loops
+
+        # Compare the unused CORE row-layers in a synchronized batch with
+        # the cost of an extra PRELUDE and CODA over that batch.
+        saved = sum(peak - depth for depth in depths)
+        if saved * self._core_layers <= capacity * self._boundary_layers:
+            return False
+        # Wait one CORE if the fractional gain in exiting rows (joining/exits)
+        # exceeds the fraction of next-token CORE work we could advance now
+        # (exits/work). Charge any unfilled rows at peak depth.
+        joining = sum(work.next_depth + 1 == work.depth_limit for _, work in refill)
+        return joining * (capacity * peak - saved) <= exits * exits
 
     def _select_spans(self, throttle_prefills, *, reserved_only=False):
         selected: list[tuple[_RequestState, LoopSpan]] = []
@@ -673,22 +721,23 @@ class LoopScheduler(SchedulerInterface):
                 first = (state, work)
                 first_priority = priority
         if self.finish_decode_token and first_priority in (None, (1, 0)):
-            return self._advance_ready_decode_core(first, ready)
+            return self._advance_ready_core(first, ready)
         if self.batch_decode_coda and first_priority == (1, 0):
             return self._batch_ready_decode_coda(first, ready)
         return first
 
-    def _advance_ready_decode_core(self, first, ready):
+    def _advance_ready_core(self, first, ready):
         if first is not None and any(
             work.prefill and work.next_op is LoopOp.CODA for _, work in ready
         ):
             return first
 
         core = [(state, work) for state, work in ready if work.next_op is LoopOp.CORE]
-        decode = [pair for pair in core if not pair[1].prefill]
-        align = 0 < len(decode) < len(core)
+        # A prompt shares the token barrier: a shallow decode CODA would
+        # otherwise open a PRELUDE before the prompt finishes its COREs.
+        align = any(work.prefill for _, work in core)
         candidate = min(
-            core if align else decode,
+            core,
             key=lambda pair: (pair[1].next_depth, pair[1].prefill),
             default=None,
         )
