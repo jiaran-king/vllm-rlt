@@ -284,8 +284,24 @@ class LoopModelRunner(GPUModelRunner):
                 tokens = graphs.padded_decode_size(real_tokens)
             elif mode is CUDAGraphMode.PIECEWISE:
                 tokens = graphs.padded_piecewise_size(real_tokens)
+                if (
+                    uniform_decode
+                    and getattr(self.model, "rlt_core_samples", False)
+                    and tokens not in graphs.decode_sizes
+                ):
+                    tokens = None
             else:
                 tokens = None
+            if tokens is not None and tokens > real_tokens and not uniform_decode:
+                prefill_layout = getattr(
+                    getattr(self, "model", None), "rlt_prefill_graph_rows", None
+                )
+                if prefill_layout is not None:
+                    layout = prefill_layout(tokens, graphs.prefill_sizes, self.max_num_reqs)
+                    # Padding cannot improve an eager fallback. Dense prefill
+                    # projections require the exact captured request widths.
+                    if tuple(span.token_count for span in step.spans) != layout[: len(step.spans)]:
+                        tokens = None
             if tokens is not None and tokens > real_tokens:
                 step.padded_tokens = tokens
                 batch_desc = replace(
@@ -400,7 +416,6 @@ class LoopModelRunner(GPUModelRunner):
         return (
             not self._wavefront_prefill
             and not self._decode_pipeline
-            and not getattr(self.model, "rlt_core_samples", False)
             and self.pcp_manager is None
             and self.dcp_size == 1
             and self.ubatch_runner is None
@@ -609,7 +624,7 @@ class LoopModelRunner(GPUModelRunner):
 
         core_samples = op is LoopOp.CORE and getattr(self.model, "rlt_core_samples", False)
         manual_coda = op is LoopOp.CODA and any(span.draft_coda for span in scheduler_output.spans)
-        groups: dict[tuple[int, bool, bool] | int | str, list[LoopSpan]] = defaultdict(list)
+        groups: dict[tuple | int | str, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         compact_core = (
@@ -651,6 +666,11 @@ class LoopModelRunner(GPUModelRunner):
         for span in scheduler_output.spans:
             if compact_core:
                 key = 0
+            elif core_samples and getattr(self.model, "rlt_batch_core_by_depth", False):
+                # One physical attention cache and at most one span per request in a forward.
+                # Decode and prefill select different attention reductions.
+                key = span.depth, span.prefill, request_lanes[span.request_id]
+                request_lanes[span.request_id] += 1
             elif core_samples and not self._mixed_core:
                 key = span.request_id
             elif op is LoopOp.CORE and not pack_core:
@@ -796,6 +816,22 @@ class LoopModelRunner(GPUModelRunner):
             step.uncommitted_row_ids = row_ids
             num_sampled = num_sampled.clone()
             num_sampled.index_fill_(0, row_ids, 0)
+        elif (
+            step is not None
+            and step.op is LoopOp.CORE
+            and getattr(self.model, "rlt_core_samples", False)
+        ):
+            # MRv2 advances computed positions by query length even for zero
+            # sampled tokens. Exclude unfinished CORE rows from both receipts
+            # and device-side position, token-history and penalty updates.
+            continuing = [
+                i
+                for i, span in enumerate(step.ordered)
+                if not span.last_core and span.request_id not in step.exit_depths
+            ]
+            if continuing:
+                step.uncommitted_row_ids = torch.tensor(continuing, device=num_sampled.device)
+                num_sampled = num_sampled.index_fill(0, step.uncommitted_row_ids, 0)
         return output, num_sampled, num_rejected
 
     def postprocess_sampled(

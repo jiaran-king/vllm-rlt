@@ -1,4 +1,4 @@
-"""Capture one Inkling loop operation with vLLM's CUDA graph wrappers."""
+"""Capture one recurrent model operation with vLLM's CUDA graph wrappers."""
 
 from bisect import bisect_left
 from collections import defaultdict
@@ -252,8 +252,10 @@ class _GraphEntry:
         padding,
         persistent_inputs,
         shared_stack=None,
+        positions_index=_POSITIONS_INPUT,
     ):
-        positions = inputs[_POSITIONS_INPUT]
+        self.positions_index = positions_index
+        positions = inputs[positions_index]
         self.borrowed_positions = persistent_inputs is not None and _same_view(
             positions, persistent_inputs.positions[: positions.numel()]
         )
@@ -266,7 +268,7 @@ class _GraphEntry:
             shared_stack if shared_stack is not None else inputs[0].clone(),
             *(
                 tensor
-                if tensor is None or (i == _POSITIONS_INPUT and self.borrowed_positions)
+                if tensor is None or (i == positions_index and self.borrowed_positions)
                 else tensor.clone()
                 for i, tensor in enumerate(inputs[1:], 1)
             ),
@@ -299,7 +301,7 @@ class _GraphEntry:
             if (
                 buffer is not None
                 and buffer is not source
-                and (index != _POSITIONS_INPUT or not self.borrowed_positions)
+                and (not self.borrowed_positions or index != self.positions_index)
             ):
                 copies.append((buffer, source))
         if 2 <= len(copies) <= 3 and all(
@@ -320,7 +322,7 @@ class _GraphEntry:
     def matches_borrowed_inputs(self, inputs, padding):
         return (
             not self.borrowed_positions
-            or _same_view(self.inputs[_POSITIONS_INPUT], inputs[_POSITIONS_INPUT])
+            or _same_view(self.inputs[self.positions_index], inputs[self.positions_index])
         ) and (not self.borrowed_padding or _same_view(self.padding, padding))
 
 
@@ -373,7 +375,7 @@ class LoopCudaGraphs:
         # The final CORE mix is always a coda handoff. Continuing requests
         # restart from their prelude, so one pass captures every legal exit.
         targets = (depth,)
-        steps_per_decode = depth + 2
+        steps_per_decode = depth + int(layout.has_prelude) + int(layout.has_coda)
         self.warming_up = True
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
@@ -427,6 +429,15 @@ class LoopCudaGraphs:
                 }
                 if sum(v[0] != "compact_core" for v in variants) == steps_per_decode:
                     captured_piecewise_sizes.append(tokens)
+                prefill_layout = getattr(
+                    getattr(runner, "model", None), "rlt_prefill_graph_rows", None
+                )
+                if prefill_layout is not None:
+                    rows = prefill_layout(
+                        tokens, self.prefill_sizes, self.config.scheduler_config.max_num_seqs
+                    )
+                    if len(rows) > requests:
+                        self._warm_shape(runner, len(rows), tokens, True, targets)
             self.compact_sizes = tuple(
                 sorted(
                     {
@@ -546,11 +557,9 @@ class LoopCudaGraphs:
             ):
                 for num_loops in targets:
                     states = {}
-                    plan = (
-                        [(LoopOp.PRELUDE, 0)]
-                        + [(LoopOp.CORE, depth) for depth in range(num_loops)]
-                        + [(LoopOp.CODA, 0)]
-                    )
+                    plan = [(LoopOp.CORE, depth) for depth in range(num_loops)]
+                    if not getattr(model, "rlt_core_samples", False):
+                        plan = [(LoopOp.PRELUDE, 0), *plan, (LoopOp.CODA, 0)]
                     for op, depth in plan:
                         spans = tuple(
                             replace(
@@ -617,7 +626,16 @@ class LoopCudaGraphs:
             self._capture_piecewise = None
             self._capture_inputs = None
 
-    def run(self, variant, step, function, *inputs, stack_input_blocks, stack_output_blocks):
+    def run(
+        self,
+        variant,
+        step,
+        function,
+        *inputs,
+        stack_input_blocks,
+        stack_output_blocks,
+        positions_index=_POSITIONS_INPUT,
+    ):
         context = get_forward_context()
         metadata = context.attn_metadata
         prepared = step.prepared_batch
@@ -679,6 +697,7 @@ class LoopCudaGraphs:
                 padding=padding,
                 persistent_inputs=self._capture_inputs,
                 shared_stack=stack,
+                positions_index=positions_index,
             )
         if not entry.matches_borrowed_inputs(inputs, padding):
             return function(*inputs)
