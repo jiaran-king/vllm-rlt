@@ -109,7 +109,9 @@ class LoopScheduler(SchedulerInterface):
         self._coalesce_mixed = options.mixed_core and options.compact_mixed_core
         # A half-full mixed-exit boundary needs the most full CODAs to pay
         # for its extra boundary pair and short CORE tail.
-        self._split_interval = (4 if self._coalesce_mixed else 2) * self.layout.num_loops
+        limit = self.layout.num_loops
+        # At most two exit variants per depth, each spanning one full loop horizon.
+        self._split_interval = 2 * limit * (limit if self._coalesce_mixed else 1)
         self._boundary_since: dict[LoopOp, int] = {}
         self._full_codas = 0
         if self.decode_pipeline and (
@@ -516,31 +518,41 @@ class LoopScheduler(SchedulerInterface):
             return due, None, None
         interval = self._split_interval
         if self._coalesce_mixed and codas:
-            if all(work.depth_limit == codas[0][1].depth_limit for _, work in codas):
-                interval = limit
-            else:
-                # Amortize the two partial boundaries over the released rows.
-                # At half occupancy this costs four loop intervals, at full two.
-                n = len(codas)
-                interval = (2 * limit * capacity + n - 1) // n
-
-            # Compare a partial boundary + the next mixed CORE with lockstep.
-            # In units of one 12-layer pass per full batch the estimate is
-            # N/n + sum(D_i)/refill, versus 1 + max(D_i). Unavailable rows
-            # get the maximum depth until their next span is observable.
             n = len(codas)
+            common_exit = all(work.depth_limit == codas[0][1].depth_limit for _, work in codas)
+            interval = limit if common_exit else (2 * limit * capacity + n - 1) // n
             if cores and 2 * n >= capacity and n < capacity:
-                refill = n + len(cores)
-                peak = max(work.depth_limit for _, work in ready)
-                depth_sum = sum(work.depth_limit for _, work in ready)
-                if refill < capacity:
-                    peak = limit
-                    depth_sum += (capacity - refill) * peak
-                if (
-                    depth_sum <= (peak - 1) * capacity
-                    and capacity * refill + n * depth_sum <= (1 + peak) * n * refill
-                ):
-                    interval = 0
+                # More requests may be admitted than one forward can hold.
+                # Price only the rows that could join this physical batch.
+                refill_cores = cores[: capacity - n] if len(cores) > capacity - n else cores
+                targets = [work.depth_limit for _, work in codas]
+                targets.extend(work.depth_limit for _, work in refill_cores)
+                refill = len(targets)
+                peak = max(targets) if refill == capacity else limit
+                depths = sum(targets) + (capacity - refill) * peak
+                savings = peak * capacity - depths
+                # Cross-multiply N/n + sum(D_i)/refill versus 1 + peak.
+                margin = (1 + peak) * n * refill - capacity * refill - n * depths
+                if savings >= capacity and margin >= 0:
+                    # Value the rows one CORE away from CODA by the token they
+                    # release and the passes their next token can save.
+                    joining = sum(
+                        1 + peak - work.depth_limit
+                        for _, work in refill_cores
+                        if work.next_depth + 1 == work.depth_limit
+                    )
+                    if joining * depths <= n * n:
+                        if margin:
+                            interval = 0
+                        else:
+                            remaining = sum(
+                                work.depth_limit - work.next_depth for _, work in refill_cores
+                            )
+                            interval = (capacity + remaining - 1) // remaining
+                elif not common_exit and savings > 0:
+                    interval = min(
+                        self._split_interval, (interval * depths + savings - 1) // savings
+                    )
         if codas and (
             len(codas) >= capacity or (len(codas) * 2 >= capacity and self._full_codas >= interval)
         ):

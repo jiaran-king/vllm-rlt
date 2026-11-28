@@ -860,10 +860,10 @@ def test_underfilled_boundary_flushes_at_deadline_with_productive_core(scheduler
 
 
 @pytest.mark.parametrize(
-    ("exits", "credits"),
-    [((1, 2), 12), ((2, 2), 3), ((1, 1), 0), ((1, 2, 2), 0)],
+    ("exits", "next_core", "credits"),
+    [((1, 2), 2, 18), ((2, 2), 2, 3), ((1, 1), 1, 1), ((1, 1), 2, 3), ((1, 2, 2), 2, 0)],
 )
-def test_partial_decode_boundary_prices_released_rows(scheduler_factory, exits, credits):
+def test_partial_decode_boundary_prices_released_rows(scheduler_factory, exits, next_core, credits):
     scheduler = scheduler_factory(coalesce=True, compact=True)
     ready = []
     for i in range(4):
@@ -871,7 +871,7 @@ def test_partial_decode_boundary_prices_released_rows(scheduler_factory, exits, 
         work = SimpleNamespace(
             prefill=False,
             next_op=LoopOp.CODA if boundary else LoopOp.CORE,
-            next_depth=2,
+            next_depth=next_core,
             depth_limit=exits[i] if boundary else 3,
             budget_skipped_at=None,
             draft_coda=False,
@@ -884,6 +884,29 @@ def test_partial_decode_boundary_prices_released_rows(scheduler_factory, exits, 
         assert scheduler._coalesced_op(ready, [], 4, LoopOp.CORE)[0] is LoopOp.CORE
     scheduler._full_codas = credits
     assert scheduler._coalesced_op(ready, [], 4, LoopOp.CORE)[0] is LoopOp.CODA
+
+
+def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factory):
+    scheduler = scheduler_factory(coalesce=True, compact=True)
+    scheduler.max_num_seqs = scheduler.max_num_scheduled_tokens = 20
+
+    def choose(completed):
+        ready = []
+        for target in (1,) * 12 + (2,) * 5 + (3,) * 3:
+            work = SimpleNamespace(
+                prefill=False,
+                next_op=LoopOp.CODA if target <= completed else LoopOp.CORE,
+                next_depth=completed,
+                depth_limit=target,
+                budget_skipped_at=None,
+                produces_token=True,
+                draft_coda=False,
+            )
+            ready.append((None, work))
+        return scheduler._coalesced_op(ready, [], len(ready), LoopOp.CORE)[0]
+
+    assert choose(1) is LoopOp.CORE
+    assert choose(2) is LoopOp.CODA
 
 
 def test_coalescing_rejects_conflicting_token_policies(scheduler_factory):
