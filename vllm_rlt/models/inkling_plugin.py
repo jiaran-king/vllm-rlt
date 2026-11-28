@@ -9,6 +9,7 @@ from types import MethodType
 
 import numpy as np
 import torch
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
@@ -39,6 +40,8 @@ from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.inkling_compact_blend import compact_blend
 from vllm_rlt.models.inkling_compact_decode import gather_decode_state
 from vllm_rlt.models.inkling_core_routes import prepare_routes, route_live_rows
+from vllm_rlt.models.inkling_hopper_recurrent import bind_recurrent_kernels, project_streams
+from vllm_rlt.models.inkling_hopper_tuning import tune_humming_experts
 from vllm_rlt.models.inkling_mixed_core import (
     _attention_metadata,
     execute_mixed_core,
@@ -887,9 +890,8 @@ def _compact_layers(
                 normalize=i != model.loop_core.start,
                 shallow_prefix=shallow_prefix,
             )
-        xq, xk, xv = attn_inputs.unbind()
         attn = layer.attn
-        q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
+        q, r, gate, sinks, k, v, k_taps, v_taps = project_streams(attn, attn_inputs)
         output = torch.zeros_like(gate, dtype=q.dtype)
         attention = _compact_attention if kv is None else type(attn)._attention
         attention(
@@ -901,8 +903,8 @@ def _compact_layers(
             sinks,
             k,
             v,
-            attn.k_sconv.dynamic_taps(xk),
-            attn.v_sconv.dynamic_taps(xv),
+            k_taps,
+            v_taps,
             None if layer.is_local else tau,
             output,
         )
@@ -937,8 +939,7 @@ def _compact_layers(
                 normalize=True,
                 shallow_prefix=shallow_prefix,
             )
-        mlp = kv.mlp_64[i] if shallow_prefix and positions.numel() == 64 else layer.mlp
-        mlp_out = mlp(mlp_inputs[0])
+        mlp_out = layer.mlp(mlp_inputs[0])
         following = i + 1
         query = model.attn_res.attn_queries[following - 1]
         norm = model.layers[following].attn_norm
@@ -1171,6 +1172,21 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     def get_model_state_cls():
         return LoopInklingModelState
 
+    def initialize_loop_kernels(self):
+        if getattr(self, "_rlt_kernel_plans_ready", False):
+            return
+        if use_sm100_kernels():
+            for layer in self.model.layers:
+                _bind_uniform_decode_plan(layer.attn)
+        elif current_platform.is_device_capability_family(90) and not envs.VLLM_BATCH_INVARIANT:
+            h20 = num_compute_units() == 78
+            for layer in self.model.layers:
+                tune_humming_experts(layer.mlp.experts, h20=h20)
+            if h20:
+                for i in self.model.loop_core:
+                    bind_recurrent_kernels(self.model.layers[i])
+        self._rlt_kernel_plans_ready = True
+
     def forward(
         self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs
     ):
@@ -1179,10 +1195,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             return super().forward(
                 input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
             )
-        if use_sm100_kernels() and not getattr(self, "_rlt_uniform_decode_plan", False):
-            for layer in self.model.layers:
-                _bind_uniform_decode_plan(layer.attn)
-            self._rlt_uniform_decode_plan = True
+        self.initialize_loop_kernels()
         if step.op is LoopOp.PRELUDE and inputs_embeds is None:
             inputs_embeds = self.model.embed_input_ids(input_ids)
         return self._forward_step(step, positions, inputs_embeds)

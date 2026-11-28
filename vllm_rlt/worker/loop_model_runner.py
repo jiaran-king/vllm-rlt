@@ -170,6 +170,7 @@ class LoopModelRunner(GPUModelRunner):
                 if (
                     self._compact_mixed_core
                     and layout.variable_depth
+                    and any(2 <= n <= 64 for n in self._loop_graphs.decode_sizes)
                     and self._loop_graphs.mode.decode_mode() is CUDAGraphMode.FULL
                     and self.device.type == "cuda"
                     and torch.cuda.get_device_capability(self.device) == (9, 0)
@@ -178,6 +179,7 @@ class LoopModelRunner(GPUModelRunner):
                     and self.ubatch_runner is None
                     and self.vllm_config.kv_transfer_config is None
                 ):
+                    self.get_model().initialize_loop_kernels()
                     self._compact_decode_kv = CompactDecodeKV.from_runner(self)
                 self._loop_graphs.warmup(self, layout, profile_only=profile_only)
                 torch.accelerator.empty_cache()

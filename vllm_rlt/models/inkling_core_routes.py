@@ -33,7 +33,9 @@ def prepare_routes(spans, device):
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["src_stack_stride", "src_terminal_stride", "src_continuation_stride"]
+)
 def _route_live_rows(
     SourceStack,
     SourcePrelude,
@@ -58,9 +60,9 @@ def _route_live_rows(
     completed: tl.constexpr,
     terminal_queries: tl.constexpr,
     previous_queries: tl.constexpr,
-    src_stack_stride: tl.constexpr,
-    src_terminal_stride: tl.constexpr,
-    src_continuation_stride: tl.constexpr,
+    src_stack_stride: tl.int32,
+    src_terminal_stride: tl.int32,
+    src_continuation_stride: tl.int32,
     tile: tl.constexpr,
 ):
     x = tl.program_id(0) * tile + tl.arange(0, tile)

@@ -1,0 +1,179 @@
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+@pytest.fixture
+def hopper():
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires Hopper")
+    return torch.Generator(device="cuda").manual_seed(413)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [1, 31, 64, 192, 1024])
+def test_rank64_blend_preserves_both_controller_roundings(hopper, tokens):
+    from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm, pair_rms_norm
+
+    from vllm_rlt.models.inkling_hopper_recurrent import hopper_blend
+
+    def tensor(shape, scale=1.0):
+        return torch.randn(shape, device="cuda", generator=hopper) * scale
+
+    width = 2304
+    layer = SimpleNamespace(
+        controller_down=tensor((4, 64, 2 * width), 0.015).bfloat16(),
+        controller_gain_forget=tensor((4, 2 * width, 64), 0.1).bfloat16(),
+    )
+    for streams, broadcast in ((slice(0, 3), True), (slice(0, 3), False), (slice(3, 4), False)):
+        s = streams.stop - streams.start
+        dest = tensor((1 if broadcast else s, tokens, width)).expand(s, -1, -1)
+        message = tensor((s, tokens, width))
+        weight = tensor((1 if broadcast else s, width)).expand(s, -1).bfloat16()
+        pair = pair_rms_norm(dest, message)
+        h = torch.bmm(pair, layer.controller_down[streams].mT)
+        gates = torch.bmm(h, layer.controller_gain_forget[streams].mT, out_dtype=torch.float32)
+        expected = blend_rms_norm(dest, message, gates, weight, 1e-6)
+        actual = hopper_blend(layer, streams, dest, message, weight, 1e-6)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [1, 8, 31, 64, 256, 1024])
+def test_batched_kv_and_dynamic_taps_read_each_stream_and_weight(hopper, tokens):
+    from vllm.models.inkling2.nvidia.attention import Inkling2Attention
+    from vllm.models.inkling2.nvidia.sconv import Inkling2ShortConv
+
+    from vllm_rlt.models.inkling_hopper_recurrent import project_streams
+
+    def tensor(*shape):
+        return torch.randn(shape, device="cuda", generator=hopper, dtype=torch.bfloat16)
+
+    splits = [3072, 384, 3072, 24, 1024, 1024]
+    attn = object.__new__(Inkling2Attention)
+    torch.nn.Module.__init__(attn)
+    attn.is_local = False
+    attn.split_sizes = splits
+    attn.q_side_splits = [*splits[:4], 0]
+    attn.qkvr = SimpleNamespace(weight=tensor(sum(splits), 2304))
+    for name in ("k_sconv", "v_sconv"):
+        conv = object.__new__(Inkling2ShortConv)
+        torch.nn.Module.__init__(conv)
+        conv.dynamic = True
+        conv.weight_proj = torch.nn.Parameter(tensor(32, 2304), requires_grad=False)
+        setattr(attn, name, conv)
+    inputs = tensor(3, tokens, 2304)
+    expected = project_streams(attn, inputs)
+    attn._rlt_batched_kv = True
+    actual = project_streams(attn, inputs)
+    for want, got in zip(expected, actual, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+def test_indexed_humming_projections_are_bitwise_exact_across_row_tiles(hopper):
+    import json
+
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+    from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
+
+    from vllm_rlt.models.inkling_hopper_tuning import tune_humming_experts
+
+    if torch.cuda.get_device_properties(0).multi_processor_count != 78:
+        pytest.skip("H20 indexed schedules")
+    shapes = ((2304, 2304), (2304, 1152))
+    weights = {}
+    for name, (n, k) in zip(("w13", "w2"), shapes, strict=True):
+        weights[name] = (
+            torch.randint(
+                256, (128, n, k // 2), dtype=torch.uint8, device="cuda", generator=hopper
+            ),
+            torch.full((128, n, k // 16), 0.125, device="cuda", dtype=torch.float8_e4m3fn),
+            torch.ones(128, device="cuda"),
+        )
+    backend = HummingExperts(weights, shapes, nvfp4=True)
+    experts = SimpleNamespace(humming=backend, ep_size=1, nvfp4=True, shapes=shapes, topk=8)
+    native = dict(backend.tunings)
+    tune_humming_experts(experts, h20=False)
+    before = dict(backend.tunings)
+    backend.tunings = native
+    tune_humming_experts(experts, h20=True)
+    after = dict(backend.tunings)
+    for rows, expected in (
+        (16, (8, 128, 5)),
+        (256, (16, 256, 4)),
+        (64 * 8, (16, 256, 4)),
+        (1024, (24, 256, 4)),
+        (8192, (32, 256, 4)),
+    ):
+        for ranges in after.values():
+            config = next(c for lo, hi, c in ranges if lo < rows <= hi)
+            assert (*config["block_shape"][:2], config["num_stages"]) == expected
+    for tokens in (2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 128, 192, 256, 384, 512, 768, 1024):
+        # A hot subset and a padded last token exercise sorting and both tails.
+        ids = torch.randint(32, (tokens, 8), device="cuda", dtype=torch.int32, generator=hopper)
+        ids[-1].fill_(-1)
+        rows = ids.numel()
+        for name, (_, k) in zip(("w13", "w2"), shapes, strict=True):
+            topk = 8 if name == "w13" else 1
+            x = torch.randn(
+                (rows // topk, k), device="cuda", dtype=torch.bfloat16, generator=hopper
+            )
+            outputs = []
+            for table in (before, after):
+                backend.tunings[name] = table[name]
+                backend.tuning_strs[name] = json.dumps(table[name])
+                alignment = moe_align_block_size(
+                    ids, backend._block_m(name, rows), 128, ignore_invalid_experts=True
+                )
+                outputs.append(backend._gemm(name, x, rows, alignment, topk, rows)[:-8])
+            assert torch.isfinite(outputs[0]).all()
+            assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))
+
+
+@pytest.mark.gpu
+def test_live_routes_are_bitwise_exact_without_recompiling_for_source_pitch(hopper):
+    from vllm_rlt.models.inkling_core_routes import CoreRoutes, _route_live_rows, route_live_rows
+
+    device = "cuda"
+    hidden = 2304
+    live = 4
+    rows = torch.arange(live, device=device, dtype=torch.int32)
+    offsets = torch.tensor([0, 0, 0, 1, 0, 1, 2, 1, 0, 3, 1, 1], device=device, dtype=torch.int32)
+    routes = CoreRoutes(([], []), (2, 2), offsets)
+    reference = torch.randn((3, live, hidden), device=device, generator=hopper).bfloat16()
+    cache = _route_live_rows.device_caches[torch.cuda.current_device()][0]
+    keys = None
+    for stride in (36_864, 147_456, 1_769_472):
+
+        def pitched(values):
+            out = torch.empty_strided(
+                values.shape, (stride, hidden, 1), device=device, dtype=values.dtype
+            )
+            return out.copy_(values)
+
+        stack = pitched(reference)
+        old_inputs = pitched(-reference[:2])
+        inputs = pitched(reference[:2] + 1)
+        state = SimpleNamespace(
+            stack=stack, prelude=reference[2], inputs=old_inputs, bank=True, prelude_blocks=1
+        )
+        cstack, cp, ci, bank, tstack, tp, ti = route_live_rows(state, 2, inputs, routes, rows, 3)
+        if keys is None:
+            keys = set(cache)
+        else:
+            assert set(cache) == keys
+        for output, expected in (
+            (cstack[0, :2], stack[0, ::2]),
+            (cstack[1, :2], state.prelude[::2]),
+            (cp[:2], state.prelude[::2]),
+            (ci[:, :2], old_inputs[:, ::2]),
+            (bank[0, :2], stack[2, ::2]),
+            (tstack, stack[:, 1::2]),
+            (tp, state.prelude[1::2]),
+            (ti, inputs[:, 1::2]),
+        ):
+            assert torch.equal(output, expected)
+        for padding in (cstack[:2, 2], cp[2], ci[:, 2], bank[:, 2]):
+            assert torch.count_nonzero(padding) == 0

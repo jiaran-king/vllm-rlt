@@ -9,6 +9,46 @@ import torch
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 
 
+def test_humming_alignment_and_residency_match_the_gemm_at_tile_boundaries():
+    import json
+
+    pytest.importorskip("vllm")
+    from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
+
+    from vllm_rlt.models.inkling_hopper_tuning import tune_humming_experts
+
+    def policy(m, k):
+        return {
+            "block_shape": (m, 256, k),
+            "warp_shape": (m, 64, k),
+            "mma_type": "wgmma",
+            "use_stream_k": False,
+            "num_ctas_per_sm": 3,
+            "num_sms": 78,
+        }
+
+    h = object.__new__(HummingExperts)
+    h.num_experts = 128
+    h.tunings = {
+        "w13": [(0, 4096, policy(40, 64)), (4096, 16384, policy(64, 64))],
+        "w2": [(0, 4096, policy(40, 32)), (4096, 16384, policy(64, 64))],
+    }
+    h.configs = dict.fromkeys(h.tunings, SimpleNamespace(shape_n=2304))
+    h.tuning_strs = {name: json.dumps(ranges) for name, ranges in h.tunings.items()}
+    tune_humming_experts(SimpleNamespace(humming=h, ep_size=1), h20=False)
+
+    for name, expected in (("w13", [40, 40, 40, 64]), ("w2", [40, 64, 64, 64])):
+        serialized = json.loads(h.tuning_strs[name])
+        resident = [
+            next(c for lo, hi, c in serialized if lo < rows <= hi)["num_ctas_per_sm"]
+            for rows in (17, 18)
+        ]
+        assert resident == [2, 3]
+        for rows, width in zip((4096, 4097, 8192, 8193), expected, strict=True):
+            gemm = next(config for lo, hi, config in serialized if lo < rows <= hi)
+            assert h._block_m(name, rows) == gemm["block_shape"][0] == width
+
+
 def test_full_op_graphs_refresh_shared_metadata_once(monkeypatch):
     pytest.importorskip("vllm")
     from vllm_rlt.worker import loop_graph

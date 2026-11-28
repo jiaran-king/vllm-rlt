@@ -13,6 +13,8 @@ from vllm.models.inkling2.nvidia.lora import add_linear_lora
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 
+from vllm_rlt.models.inkling_hopper_recurrent import project_streams
+
 
 @dataclass
 class _CoreGroup:
@@ -91,11 +93,9 @@ def _run_mixed_layer(model, i, positions, tau, stack, blocks, groups):
         )
         for group, message in zip(groups, messages, strict=True)
     ]
-    xq, xk, xv = _gather_rows(attn_inputs, groups, size)
     attn = layer.attn
-    q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
-    k_dynamic = attn.k_sconv.dynamic_taps(xk)
-    v_dynamic = attn.v_sconv.dynamic_taps(xv)
+    streams = _gather_rows(attn_inputs, groups, size)
+    q, r, gate, sinks, k, v, k_dynamic, v_dynamic = project_streams(attn, streams)
     attn_result = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
     scratch = torch.empty_like(attn_result)
     for group in groups:
@@ -276,11 +276,9 @@ def _compact_core_layer(model, i, positions, tau, stack, blocks, groups):
         attn_inputs.append(inputs)
         messages.append(message)
 
-    xq, xk, xv = torch.cat(attn_inputs, dim=1).unbind()
     attn = layer.attn
-    q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
-    k_dynamic = attn.k_sconv.dynamic_taps(xk)
-    v_dynamic = attn.v_sconv.dynamic_taps(xv)
+    streams = torch.cat(attn_inputs, dim=1)
+    q, r, gate, sinks, k, v, k_dynamic, v_dynamic = project_streams(attn, streams)
     out = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
     for group in groups:
         rows = group.rows
