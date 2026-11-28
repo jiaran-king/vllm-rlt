@@ -24,6 +24,7 @@ from vllm.v1.worker.workspace import lock_workspace
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
 from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 from vllm_rlt.worker.loop_state import LoopExecution, PreparedBatch, loop_execution
 from vllm_rlt.worker.ordinary_inputs import OrdinaryInputBuilder, _prepare_rows
@@ -174,6 +175,7 @@ class LoopModelRunner(GPUModelRunner):
         self._wavefront_prefill = options.wavefront_prefill
         self._mixed_core = options.mixed_core
         self._compact_mixed_core = options.compact_mixed_core
+        self._compact_decode_kv = None
         self._packed_prefill = options.packed_prefill
         self._decode_pipeline = options.decode_pipeline
         self._merge_decode_core = options.merge_decode_core
@@ -214,6 +216,18 @@ class LoopModelRunner(GPUModelRunner):
             torch.accelerator.empty_cache()
             free_before = torch.accelerator.get_memory_info()[0]
             try:
+                if (
+                    self._compact_mixed_core
+                    and layout.variable_depth
+                    and self._loop_graphs.mode.decode_mode() is CUDAGraphMode.FULL
+                    and self.device.type == "cuda"
+                    and torch.cuda.get_device_capability(self.device) == (9, 0)
+                    and self.pcp_manager is None
+                    and self.dcp_size == 1
+                    and self.ubatch_runner is None
+                    and self.vllm_config.kv_transfer_config is None
+                ):
+                    self._compact_decode_kv = CompactDecodeKV.from_runner(self)
                 self._loop_graphs.warmup(self, layout, profile_only=profile_only)
                 torch.accelerator.empty_cache()
                 memory += max(0, free_before - torch.accelerator.get_memory_info()[0])
@@ -221,6 +235,7 @@ class LoopModelRunner(GPUModelRunner):
                 if profile_only:
                     # vLLM releases the temporary KV cache and graph pool next.
                     self._loop_graphs.entries.clear()
+                    self._compact_decode_kv = None
         if not profile_only:
             lock_workspace()
         return memory
@@ -273,16 +288,30 @@ class LoopModelRunner(GPUModelRunner):
                 span.prefill for span in step.spans
             )
             if self._loop_graphs is not None:
-                tokens = self._loop_graphs.padded_compact_size(batch_req_state.num_tokens)
+                full = (
+                    getattr(self, "_compact_decode_kv", None) is not None
+                    and step.uniform_decode
+                    and not batch_req_state.has_prefill
+                )
+                tokens = (
+                    self._loop_graphs.padded_compact_full_size(batch_req_state.num_tokens)
+                    if full
+                    else None
+                )
+                full = tokens is not None
+                if full:
+                    step.compact_decode = self._compact_decode_kv
+                else:
+                    tokens = self._loop_graphs.padded_compact_size(batch_req_state.num_tokens)
                 if tokens is not None:
                     step.padded_tokens = tokens
                     batch_desc = replace(
                         batch_desc,
-                        cg_mode=CUDAGraphMode.PIECEWISE,
-                        num_reqs=None,
+                        cg_mode=CUDAGraphMode.FULL if full else CUDAGraphMode.PIECEWISE,
+                        num_reqs=tokens if full else None,
                         num_tokens=tokens,
-                        uniform_token_count=None,
-                        max_query_len=None,
+                        uniform_token_count=1 if full else None,
+                        max_query_len=1 if full else None,
                     )
         rows = self._input_rows(step, batch_req_state, num_active_loras)
         if (

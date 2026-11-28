@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+    from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
     from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan
@@ -56,6 +57,7 @@ class LoopExecution:
     coda_tail_moe: bool = field(init=False, default=False)
     merged_core: bool = field(init=False, default=False)
     compact_core: bool = field(init=False, default=False)
+    compact_decode: CompactDecodeKV | None = field(init=False, default=None)
     core_group_metadata: tuple[dict[str, object], ...] = field(init=False, default=())
     decode_slot_capacity: int = field(init=False, default=0)
     ordered: tuple[LoopSpan, ...] = field(init=False, default=())

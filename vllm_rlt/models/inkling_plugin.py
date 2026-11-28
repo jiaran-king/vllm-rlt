@@ -357,6 +357,8 @@ class LoopInklingModelState(DefaultModelState):
     def _prepare_compact_core(
         self, step, input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config
     ):
+        if step.compact_decode is not None:
+            return step.compact_decode.metadata(step.padded_tokens)
         # A compact group only splits at whole requests. Sequence lengths and
         # physical cache tables are views of the original MRv2 batch.
         if not hasattr(self, "_compact_layers"):
@@ -843,8 +845,10 @@ class _CompactMix:
         return output
 
 
-def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bindings):
+def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bindings, kv=None):
     """Run shared weights over the bucket. Attention resolves the live slices."""
+    if kv is not None:
+        kv.route(rows)
     mask = rows.bitwise_and(1).bool().view(1, -1, 1)
     mix = _CompactMix(stack[blocks], positions)
     for i in model.loop_core:
@@ -867,8 +871,9 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
         attn = layer.attn
         q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
         output = torch.zeros_like(gate, dtype=q.dtype)
-        _compact_attention(
-            attn,
+        attention = _compact_attention if kv is None else type(attn)._attention
+        attention(
+            attn if kv is None else kv.attention[i],
             positions,
             q,
             r,
@@ -883,8 +888,12 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
         )
         projected = linear(output, attn.wo_ud.weight)
         owner = layer.conv_states[0]
-        binding = bindings[i - model.loop_core.start]
-        attn_out = _compact_conv(layer.attn_sconv, owner, projected, positions, rows, binding)
+        if kv is None:
+            binding = bindings[i - model.loop_core.start]
+            attn_out = _compact_conv(layer.attn_sconv, owner, projected, positions, rows, binding)
+        else:
+            owner = kv.attention[i].conv_states[0]
+            attn_out = layer.attn_sconv(projected, positions, owner=owner)
         first = i % model.block_size == 0
         blocks += first
         last = None if first else partial
@@ -894,7 +903,11 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
         normalized = mix(attn_out, stack[:blocks], last, query, norm)
         blended = layer.blend(slice(3, 4), mixed, messages[3:], norm.weight, norm.eps)
         mlp_out = layer.mlp(torch.where(mask, blended, normalized)[0])
-        conv_out = _compact_conv(layer.mlp_sconv, owner, mlp_out, positions, rows, binding)
+        conv_out = (
+            _compact_conv(layer.mlp_sconv, owner, mlp_out, positions, rows, binding)
+            if kv is None
+            else layer.mlp_sconv(mlp_out, positions, owner=owner)
+        )
         # The native fused conv rounds y to bf16 before accumulating the
         # residual and addend in fp32. The previous partial may alias the output.
         residual = attn_out.float() if first else partial.float() + attn_out.float()
@@ -913,16 +926,16 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
 
 def execute_compact_core(adapter, step, positions, tau):
     graphs = step.graphs
-    if graphs is None or not graphs.can_run_compact(positions.numel()):
+    kv = step.compact_decode
+    if kv is None and (graphs is None or not graphs.can_run_compact(positions.numel())):
         return _eager_compact_core(adapter, step, positions, tau)
 
     groups, states = [], []
     offset = 0
-    for ((depth, terminal), spans), metadata in zip(
-        groupby(step.ordered, attrgetter("depth", "last_core")),
-        step.core_group_metadata,
-        strict=True,
+    for index, ((depth, terminal), spans) in enumerate(
+        groupby(step.ordered, attrgetter("depth", "last_core"))
     ):
+        metadata = None if kv is not None else step.core_group_metadata[index]
         spans = tuple(spans)
         state = _InklingState.concatenate(
             [step.state[span.request_id].pop(span.token_start) for span in spans]
@@ -944,22 +957,32 @@ def execute_compact_core(adapter, step, positions, tau):
     bank = stack.new_zeros((completed - blocks, tokens, stack.size(2)))
     row_groups = np.full(tokens, -2, dtype=np.int32)
     for index, (state, rows, _, _) in enumerate(states):
-        row_groups[rows] = 2 * index + (state.bank is not None)
+        selector = (
+            (rows.stop - rows.start) * kv.plans.size(1) + groups[index][0]
+            if kv is not None
+            else index
+        )
+        row_groups[rows] = 2 * selector + (state.bank is not None)
         stack[: blocks + 1, rows].copy_(state.stack[: blocks + 1])
         inputs[:, rows].copy_(state.inputs)
         if state.bank is not None:
             bank[:, rows].copy_(state.bank)
 
     tags = async_tensor_h2d(row_groups, device=stack.device)
-    bindings = _compact_conv_bindings(model, groups, stack.device)
+    bindings = None if kv is not None else _compact_conv_bindings(model, groups, stack.device)
 
     def compute(stack, inputs, bank, positions, tau, tags, bindings):
+        if kv is not None:
+            with _attention_metadata(kv.metadata(tags.numel())):
+                return _compact_layers(
+                    model, blocks, stack, inputs, bank, positions, tau, tags, bindings, kv
+                )
         return _compact_layers(model, blocks, stack, inputs, bank, positions, tau, tags, bindings)
 
     handle = _compact_groups.set(groups)
     try:
         output = graphs.run(
-            ("compact_core", blocks),
+            ("compact_full" if kv is not None else "compact_core", blocks),
             step,
             compute,
             stack,

@@ -5,6 +5,12 @@ from vllm.v1.worker.gpu_worker import Worker
 
 
 class LoopWorker(Worker):
+    def extend_kv_cache(self, num_blocks):
+        super().extend_kv_cache(num_blocks)
+        compact = self.model_runner._compact_decode_kv
+        if compact is not None:
+            compact.set_committed_blocks(num_blocks)
+
     def _make_model_runner(self):
         from vllm_rlt.worker.loop_model_runner import LoopModelRunner
 

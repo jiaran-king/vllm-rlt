@@ -354,6 +354,7 @@ class LoopCudaGraphs:
         else:
             self.decode_sizes = ()
         self.sizes = frozenset(self.prefill_sizes + self.decode_sizes)
+        self.compact_full_sizes: tuple[int, ...] = ()
         self.compact_sizes: tuple[int, ...] = ()
         self.entries = {}
         self.capture_stream = torch.cuda.Stream()
@@ -385,6 +386,14 @@ class LoopCudaGraphs:
             for t in self.decode_sizes
             if compact and 2 <= t <= 64 and self.mode.mixed_mode() is CUDAGraphMode.PIECEWISE
         )
+        self.compact_full_sizes = tuple(
+            t
+            for t in self.decode_sizes
+            if compact
+            and full_decode
+            and 2 <= t <= 64
+            and getattr(runner, "_compact_decode_kv", None) is not None
+        )
         try:
             for tokens in reversed(self.decode_sizes):
                 self._warm_shape(runner, tokens, tokens, False, targets)
@@ -393,7 +402,9 @@ class LoopCudaGraphs:
                         {
                             key[1]
                             for key in self.entries
-                            if key[0] is CUDAGraphMode.FULL and key[2] == tokens
+                            if key[0] is CUDAGraphMode.FULL
+                            and key[2] == tokens
+                            and key[1][0] != "compact_full"
                         }
                     )
                     if captured == steps_per_decode:
@@ -424,16 +435,26 @@ class LoopCudaGraphs:
                     }
                 )
             )
+            self.compact_full_sizes = tuple(
+                sorted(
+                    {
+                        key[2]
+                        for key in self.entries
+                        if key[0] is CUDAGraphMode.FULL and key[1][0] == "compact_full"
+                    }
+                )
+            )
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
                 "FULL decode batches=%s with %d graphs per batch, "
-                "PIECEWISE prefill capture sizes=%s, compact CORE sizes=%s",
+                "PIECEWISE prefill capture sizes=%s, compact CORE sizes=%s, FULL compact decode=%s",
                 "memory estimate capture" if profile_only else "startup warmup",
                 len(self.entries),
                 sorted(captured_decode_sizes),
                 steps_per_decode,
                 sorted(captured_piecewise_sizes),
                 self.compact_sizes,
+                self.compact_full_sizes,
             )
             self.warmed_up = not profile_only
             if self.warmed_up:
@@ -445,6 +466,10 @@ class LoopCudaGraphs:
 
     def can_run_compact(self, tokens):
         return tokens in self.compact_sizes
+
+    def padded_compact_full_size(self, tokens):
+        index = bisect_left(self.compact_full_sizes, tokens)
+        return self.compact_full_sizes[index] if index < len(self.compact_full_sizes) else None
 
     def padded_compact_size(self, tokens):
         index = bisect_left(self.compact_sizes, tokens)
@@ -546,13 +571,14 @@ class LoopCudaGraphs:
                             )
                         finally:
                             loop_execution.reset(context)
-                        if (
-                            op is LoopOp.PRELUDE
-                            and not prefill
-                            and tokens in getattr(self, "compact_sizes", ())
-                        ):
-                            # A single depth is sufficient to capture the shared tensor
-                            # program. The eager breaks resolve the active slices on replay.
+                        if op is not LoopOp.PRELUDE or prefill:
+                            continue
+                        modes = []
+                        if tokens in getattr(self, "compact_sizes", ()):
+                            modes.append(None)
+                        if tokens in getattr(self, "compact_full_sizes", ()):
+                            modes.append(runner._compact_decode_kv)
+                        for kv in modes:
                             compact_rows = tuple(replace(span, last_core=True) for span in spans)
                             compact = LoopExecution(
                                 LoopOp.CORE,
@@ -568,6 +594,7 @@ class LoopCudaGraphs:
                                 self,
                             )
                             compact.compact_core = True
+                            compact.compact_decode = kv
                             compact.context_limit = step.context_limit
                             compact.ordered = compact_rows
                             compact.core_group_metadata = (attn.attn_metadata,)
@@ -600,7 +627,7 @@ class LoopCudaGraphs:
         )
         mode = (
             self.mode.decode_mode()
-            if uniform_decode and not step.compact_core
+            if uniform_decode and (not step.compact_core or step.compact_decode is not None)
             else self.mode.mixed_mode()
         )
         if mode is CUDAGraphMode.FULL and not uniform_decode:
@@ -610,7 +637,7 @@ class LoopCudaGraphs:
             return function(*inputs)
 
         layout = None
-        if mode is CUDAGraphMode.FULL:
+        if mode is CUDAGraphMode.FULL and step.compact_decode is None:
             if prepared is not None and prepared.metadata is metadata:
                 if prepared.metadata_layout is None:
                     prepared.metadata_layout = _metadata_layout(metadata)
