@@ -133,23 +133,38 @@ def test_indexed_humming_projections_are_bitwise_exact_across_row_tiles(hopper):
 
 
 @pytest.mark.gpu
-def test_live_routes_are_bitwise_exact_without_recompiling_for_source_pitch(hopper):
+def test_live_routes_reuse_one_kernel_across_source_strides_and_row_counts(hopper):
     from vllm_rlt.models.inkling.core_routes import CoreRoutes, _route_live_rows, route_live_rows
 
-    device = "cuda"
     hidden = 2304
-    live = 4
-    rows = torch.arange(live, device=device, dtype=torch.int32)
-    offsets = torch.tensor([0, 0, 0, 1, 0, 1, 2, 1, 0, 3, 1, 1], device=device, dtype=torch.int32)
-    routes = CoreRoutes(([], []), (2, 2), offsets)
-    reference = torch.randn((3, live, hidden), device=device, generator=hopper).bfloat16()
     cache = _route_live_rows.device_caches[torch.cuda.current_device()][0]
     keys = None
-    for stride in (36_864, 147_456, 1_769_472):
+    # Alongside W7's pitches, cover singleton, aligned and unaligned counts
+    # on both lanes. These select distinct Triton integer keys by default.
+    for stride, continuing, terminal, width in (
+        (36_864, 2, 2, 3),
+        (147_456, 1, 15, 16),
+        (1_769_472, 16, 1, 16),
+        (147_456, 16, 16, 32),
+    ):
+        live = continuing + terminal
+        order = sorted(range(live), key=lambda row: row % 2)
+        crows, trows = sorted(order[:continuing]), sorted(order[continuing:])
+        offsets = [None] * live
+        for lane, indices in enumerate((crows, trows)):
+            for dst, src in enumerate(indices):
+                offsets[src] = (src, dst, lane)
+        routes = CoreRoutes(
+            ([], []),
+            (continuing, terminal),
+            torch.tensor(offsets, device="cuda", dtype=torch.int32).flatten(),
+        )
+        rows = torch.arange(live, device="cuda", dtype=torch.int32)
+        reference = torch.randn((3, live, hidden), device="cuda", generator=hopper).bfloat16()
 
         def pitched(values):
             out = torch.empty_strided(
-                values.shape, (stride, hidden, 1), device=device, dtype=values.dtype
+                values.shape, (stride, hidden, 1), device="cuda", dtype=values.dtype
             )
             return out.copy_(values)
 
@@ -159,21 +174,28 @@ def test_live_routes_are_bitwise_exact_without_recompiling_for_source_pitch(hopp
         state = SimpleNamespace(
             stack=stack, prelude=reference[2], inputs=old_inputs, bank=True, prelude_blocks=1
         )
-        cstack, cp, ci, bank, tstack, tp, ti = route_live_rows(state, 2, inputs, routes, rows, 3)
+        cstack, cp, ci, bank, tstack, tp, ti = route_live_rows(
+            state, 2, inputs, routes, rows, width
+        )
         if keys is None:
             keys = set(cache)
         else:
             assert set(cache) == keys
         for output, expected in (
-            (cstack[0, :2], stack[0, ::2]),
-            (cstack[1, :2], state.prelude[::2]),
-            (cp[:2], state.prelude[::2]),
-            (ci[:, :2], old_inputs[:, ::2]),
-            (bank[0, :2], stack[2, ::2]),
-            (tstack, stack[:, 1::2]),
-            (tp, state.prelude[1::2]),
-            (ti, inputs[:, 1::2]),
+            (cstack[0, :continuing], stack[0, crows]),
+            (cstack[1, :continuing], state.prelude[crows]),
+            (cp[:continuing], state.prelude[crows]),
+            (ci[:, :continuing], old_inputs[:, crows]),
+            (bank[0, :continuing], stack[2, crows]),
+            (tstack, stack[:, trows]),
+            (tp, state.prelude[trows]),
+            (ti, inputs[:, trows]),
         ):
             assert torch.equal(output, expected)
-        for padding in (cstack[:2, 2], cp[2], ci[:, 2], bank[:, 2]):
+        for padding in (
+            cstack[:2, continuing:],
+            cp[continuing:],
+            ci[:, continuing:],
+            bank[:, continuing:],
+        ):
             assert torch.count_nonzero(padding) == 0

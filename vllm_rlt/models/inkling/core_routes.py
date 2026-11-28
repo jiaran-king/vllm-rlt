@@ -33,8 +33,18 @@ def prepare_routes(spans, device):
     )
 
 
+# Arrivals change row counts, padding and backing pitches. They only change
+# addresses and masks, so one kernel serves every value at a given layer layout.
 @triton.jit(
-    do_not_specialize=["src_stack_stride", "src_terminal_stride", "src_continuation_stride"]
+    do_not_specialize=[
+        "actual",
+        "continuing",
+        "continue_width",
+        "terminal",
+        "src_stack_stride",
+        "src_terminal_stride",
+        "src_continuation_stride",
+    ]
 )
 def _route_live_rows(
     SourceStack,
