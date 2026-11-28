@@ -887,39 +887,54 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
             output,
         )
         projected = linear(output, attn.wo_ud.weight)
-        owner = layer.conv_states[0]
-        if kv is None:
-            binding = bindings[i - model.loop_core.start]
-            attn_out = _compact_conv(layer.attn_sconv, owner, projected, positions, rows, binding)
-        else:
-            owner = kv.attention[i].conv_states[0]
-            attn_out = layer.attn_sconv(projected, positions, owner=owner)
         first = i % model.block_size == 0
         blocks += first
         last = None if first else partial
         query = model.attn_res.mlp_queries[i]
         norm = layer.mlp_norm
-        mixed = mix(attn_out, stack[:blocks], last, query, None)
+        if kv is None:
+            owner = layer.conv_states[0]
+            binding = bindings[i - model.loop_core.start]
+            attn_out = _compact_conv(layer.attn_sconv, owner, projected, positions, rows, binding)
+            mixed = mix(attn_out, stack[:blocks], last, query, None)
+        else:
+            owner = kv.attention[i].conv_states[0]
+            attn_out = torch.empty_like(partial)
+            mixed = layer.attn_sconv.conv_mix(
+                projected, positions, attn_out, stack[:blocks], last, query, None, owner=owner
+            )
         normalized = mix(attn_out, stack[:blocks], last, query, norm)
         blended = layer.blend(slice(3, 4), mixed, messages[3:], norm.weight, norm.eps)
         mlp_out = layer.mlp(torch.where(mask, blended, normalized)[0])
-        conv_out = (
-            _compact_conv(layer.mlp_sconv, owner, mlp_out, positions, rows, binding)
-            if kv is None
-            else layer.mlp_sconv(mlp_out, positions, owner=owner)
-        )
-        # The native fused conv rounds y to bf16 before accumulating the
-        # residual and addend in fp32. The previous partial may alias the output.
-        residual = attn_out.float() if first else partial.float() + attn_out.float()
-        stack[blocks].copy_(residual + conv_out.float())
         following = i + 1
         query = model.attn_res.attn_queries[following - 1]
         norm = model.layers[following].attn_norm
-        normalized = mix(stack[blocks], stack[:blocks], None, query, norm)
-        if following == model.loop_core.stop:
-            # All continuing rows rebuild their inputs from the prelude.
-            return normalized
-        raw = mix(stack[blocks], stack[:blocks], None, query, None)
+        final = following == model.loop_core.stop
+        if kv is None:
+            conv_out = _compact_conv(layer.mlp_sconv, owner, mlp_out, positions, rows, binding)
+            # Match the native conv's BF16 rounding before FP32 residual accumulation.
+            residual = attn_out.float() if first else partial.float() + attn_out.float()
+            stack[blocks].copy_(residual + conv_out.float())
+            normalized = mix(stack[blocks], stack[:blocks], None, query, norm)
+            if final:
+                return normalized
+            raw = mix(stack[blocks], stack[:blocks], None, query, None)
+        else:
+            raw = layer.mlp_sconv.conv_mix(
+                mlp_out,
+                positions,
+                stack[blocks],
+                stack[:blocks],
+                None,
+                query,
+                norm if final else None,
+                addend=attn_out,
+                residual=last,
+                owner=owner,
+            )
+            if final:
+                return raw
+            normalized = mix(stack[blocks], stack[:blocks], None, query, norm)
         inputs = torch.where(mask, raw, normalized)
     raise AssertionError("empty Inkling core")
 
