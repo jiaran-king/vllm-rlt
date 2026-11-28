@@ -859,7 +859,10 @@ def test_underfilled_boundary_flushes_at_deadline_with_productive_core(scheduler
     assert choices == [LoopOp.CORE] * bound + [boundary]
 
 
-@pytest.mark.parametrize(("exits", "credits"), [((1, 2), 12), ((1, 2, 2), 8), ((2, 2), 3)])
+@pytest.mark.parametrize(
+    ("exits", "credits"),
+    [((1, 2), 12), ((2, 2), 3), ((1, 1), 0), ((1, 2, 2), 0)],
+)
 def test_partial_decode_boundary_prices_released_rows(scheduler_factory, exits, credits):
     scheduler = scheduler_factory(coalesce=True, compact=True)
     ready = []
@@ -876,8 +879,9 @@ def test_partial_decode_boundary_prices_released_rows(scheduler_factory, exits, 
         )
         ready.append((None, work))
 
-    scheduler._full_codas = credits - 1
-    assert scheduler._coalesced_op(ready, [], 4, LoopOp.CORE)[0] is LoopOp.CORE
+    if credits:
+        scheduler._full_codas = credits - 1
+        assert scheduler._coalesced_op(ready, [], 4, LoopOp.CORE)[0] is LoopOp.CORE
     scheduler._full_codas = credits
     assert scheduler._coalesced_op(ready, [], 4, LoopOp.CORE)[0] is LoopOp.CODA
 

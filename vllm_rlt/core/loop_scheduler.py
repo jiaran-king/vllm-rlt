@@ -523,6 +523,24 @@ class LoopScheduler(SchedulerInterface):
                 # At half occupancy this costs four loop intervals, at full two.
                 n = len(codas)
                 interval = (2 * limit * capacity + n - 1) // n
+
+            # Compare a partial boundary + the next mixed CORE with lockstep.
+            # In units of one 12-layer pass per full batch the estimate is
+            # N/n + sum(D_i)/refill, versus 1 + max(D_i). Unavailable rows
+            # get the maximum depth until their next span is observable.
+            n = len(codas)
+            if cores and 2 * n >= capacity and n < capacity:
+                refill = n + len(cores)
+                peak = max(work.depth_limit for _, work in ready)
+                depth_sum = sum(work.depth_limit for _, work in ready)
+                if refill < capacity:
+                    peak = limit
+                    depth_sum += (capacity - refill) * peak
+                if (
+                    depth_sum <= (peak - 1) * capacity
+                    and capacity * refill + n * depth_sum <= (1 + peak) * n * refill
+                ):
+                    interval = 0
         if codas and (
             len(codas) >= capacity or (len(codas) * 2 >= capacity and self._full_codas >= interval)
         ):
