@@ -1,5 +1,6 @@
 """Ouro's recurrent layer execution on vLLM's dense model components."""
 
+from collections import defaultdict
 from dataclasses import dataclass
 
 import torch
@@ -14,8 +15,9 @@ from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl, TritonAt
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.models.base import ExecutionGroup
 from vllm_rlt.worker.kv_updates import backfill_kv, mask_slot_mapping
-from vllm_rlt.worker.loop_state import loop_execution
+from vllm_rlt.worker.loop_state import loop_execution, ordinary_capture_steps
 
 
 @triton.jit
@@ -178,6 +180,10 @@ class _OuroState:
 
 
 class _OuroModelState(DefaultModelState):
+    @staticmethod
+    def capture_recipes(runner, graphs, rows, depth, metadata):
+        return ordinary_capture_steps(rows, depth, graphs, boundaries=False)
+
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._sm90 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
@@ -267,6 +273,18 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         return (
             (width,) * requests if width > 1 and not tail and 1 < requests <= max_requests else ()
         )
+
+    @staticmethod
+    def execution_groups(runner, plan):
+        # A physical attention pass has one depth and at most one span per
+        # request. Prefill keeps its per-prompt dense reduction shape.
+        groups = defaultdict(list)
+        lanes = defaultdict(int)
+        for span in plan.spans:
+            key = span.depth, span.prefill, lanes[span.request_id]
+            groups[key].append(span)
+            lanes[span.request_id] += 1
+        return [ExecutionGroup(tuple(spans)) for spans in groups.values()]
 
     @staticmethod
     def get_model_state_cls():

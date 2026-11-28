@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
     from vllm_rlt.models.base import PackedLoopState
-    from vllm_rlt.models.inkling.compact_kv import CompactDecodeKV
     from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan
@@ -51,13 +50,10 @@ class LoopExecution:
     uniform_decode: bool | None = field(init=False, default=None)
     graph_stack: torch.Tensor | None = field(init=False, default=None)
     context_limit: int | None = field(init=False, default=None)
-    coda_tail_moe: bool = field(init=False, default=False)
     merged_core: bool = field(init=False, default=False)
+    model_payload: object | None = field(init=False, default=None)
+    compact_full: bool = field(init=False, default=False)
     compact_core: bool = field(init=False, default=False)
-    compact_decode: CompactDecodeKV | None = field(init=False, default=None)
-    compact_cohort_floor: int | None = field(init=False, default=None)
-    core_group_metadata: tuple[dict[str, object], ...] = field(init=False, default=())
-    decode_slot_capacity: int = field(init=False, default=0)
     ordered: tuple[LoopSpan, ...] = field(init=False, default=())
     exit_depths: dict[str, int] = field(init=False, default_factory=dict)
     draft_tokens: dict[str, int] = field(init=False, default_factory=dict)
@@ -65,3 +61,19 @@ class LoopExecution:
 
 
 loop_execution: ContextVar[LoopExecution | None] = ContextVar("loop_execution", default=None)
+
+
+def ordinary_capture_steps(rows, num_loops, graphs, *, boundaries):
+    states = {}
+    plan = [(LoopOp.CORE, depth) for depth in range(num_loops)]
+    if boundaries:
+        plan = [(LoopOp.PRELUDE, 0), *plan, (LoopOp.CODA, 0)]
+    for op, depth in plan:
+        spans = tuple(
+            replace(row, depth=depth, last_core=op is LoopOp.CORE and depth == num_loops - 1)
+            for row in rows
+        )
+        step = LoopExecution(op, spans, states, {}, graphs)
+        step.context_limit = graphs.config.model_config.max_model_len
+        step.ordered = spans
+        yield step

@@ -144,53 +144,16 @@ class OrdinaryInputBuilder:
         pack[0, num_reqs:] = 0
         pack[1] = cpu_offsets
         indices, offsets = async_tensor_h2d(pack, device=buf.device).unbind()
-        token_tile = 256
-        max_length = max(int(counts.max()), padded - num_tokens)
-        tables = self.block_tables
-        table_args = (
-            (
-                tables.block_table_ptrs,
-                tables.block_table_strides,
-                tables.block_sizes_tensor,
-                tables.slot_mapping_enabled,
-                tables.slot_mappings,
-            )
-            if prepare_decode_slots
-            else (buf.positions,) * 5
-        )
-        groups = tables.num_kv_cache_groups if prepare_decode_slots else 0
-        _prepare_rows[(num_reqs + 1, triton.cdiv(max_length, token_tile))](
+        prepare_rows(
+            self,
             indices,
             offsets,
-            req.num_computed_tokens.gpu,
-            req.prefill_len.gpu,
-            req.all_token_ids.gpu,
-            req.last_sampled_tokens,
-            req.next_prefill_tokens,
-            buf.input_ids,
-            buf.positions,
-            buf.seq_lens,
-            buf.query_start_loc,
-            self.logit_rows,
-            buf.is_padding,
-            *table_args,
             num_tokens,
             padded,
             num_reqs,
-            buf.max_num_reqs,
-            req.all_token_ids.gpu.stride(0),
-            req.next_prefill_tokens.stride(0),
-            req.next_prefill_tokens.shape[0],
-            triton.next_power_of_2(req.next_prefill_tokens.shape[0]),
-            triton.next_power_of_2(buf.max_num_reqs + 1),
-            token_tile,
-            groups,
-            triton.next_power_of_2(max(groups, 1)),
-            tables.slot_mappings.stride(0) if groups else 0,
-            tables.slot_mappings.shape[1] if groups else 0,
-            PAD_SLOT_ID,
+            max(int(counts.max()), padded - num_tokens),
+            prepare_decode_slots,
         )
-
         computed = req.num_computed_tokens_np[mapping]
         seq_lens_cpu = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(computed, counts, out=seq_lens_cpu[:num_reqs])
@@ -230,3 +193,54 @@ class OrdinaryInputBuilder:
             prefill_runs_as_decode_np=state.prefill_runs_as_decode_np,
             max_seq_len_np=state.max_seq_len_np,
         )
+
+
+def prepare_rows(
+    builder, indices, offsets, num_tokens, padded, num_reqs, max_length, prepare_decode_slots
+):
+    buf, req = builder.buffers, builder.requests
+    token_tile = 256
+    tables = builder.block_tables
+    table_args = (
+        (
+            tables.block_table_ptrs,
+            tables.block_table_strides,
+            tables.block_sizes_tensor,
+            tables.slot_mapping_enabled,
+            tables.slot_mappings,
+        )
+        if prepare_decode_slots
+        else (buf.positions,) * 5
+    )
+    groups = tables.num_kv_cache_groups if prepare_decode_slots else 0
+    _prepare_rows[(num_reqs + 1, triton.cdiv(max_length, token_tile))](
+        indices,
+        offsets,
+        req.num_computed_tokens.gpu,
+        req.prefill_len.gpu,
+        req.all_token_ids.gpu,
+        req.last_sampled_tokens,
+        req.next_prefill_tokens,
+        buf.input_ids,
+        buf.positions,
+        buf.seq_lens,
+        buf.query_start_loc,
+        builder.logit_rows,
+        buf.is_padding,
+        *table_args,
+        num_tokens,
+        padded,
+        num_reqs,
+        buf.max_num_reqs,
+        req.all_token_ids.gpu.stride(0),
+        req.next_prefill_tokens.stride(0),
+        req.next_prefill_tokens.shape[0],
+        triton.next_power_of_2(req.next_prefill_tokens.shape[0]),
+        triton.next_power_of_2(buf.max_num_reqs + 1),
+        token_tile,
+        groups,
+        triton.next_power_of_2(max(groups, 1)),
+        tables.slot_mappings.stride(0) if groups else 0,
+        tables.slot_mappings.shape[1] if groups else 0,
+        PAD_SLOT_ID,
+    )

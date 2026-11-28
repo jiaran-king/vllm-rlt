@@ -51,15 +51,15 @@ def test_humming_alignment_and_residency_match_the_gemm_at_tile_boundaries():
 
 def test_full_op_graphs_refresh_shared_metadata_once(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.worker import loop_graph
+    from vllm_rlt.worker import graph_staging
 
     @dataclass
     class Metadata:
         seq_lens: torch.Tensor
 
-    monkeypatch.setattr(loop_graph, "_metadata_fields", lambda md: {"seq_lens": md.seq_lens})
+    monkeypatch.setattr(graph_staging, "_metadata_fields", lambda md: {"seq_lens": md.seq_lens})
     dummy = Metadata(torch.zeros(2, dtype=torch.int32))
-    buffers = loop_graph._FullGraphMetadata({"a": dummy, "b": dummy})
+    buffers = graph_staging._FullGraphMetadata({"a": dummy, "b": dummy})
     live = Metadata(torch.tensor([11, 22], dtype=torch.int32))
     source = {"a": live, "b": live}
 
@@ -79,7 +79,7 @@ def test_full_op_graphs_refresh_shared_metadata_once(monkeypatch):
 
 def test_full_graph_checks_borrowed_metadata_before_staging_temporaries(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.worker import loop_graph
+    from vllm_rlt.worker import graph_staging
 
     @dataclass
     class Metadata:
@@ -87,13 +87,13 @@ def test_full_graph_checks_borrowed_metadata_before_staging_temporaries(monkeypa
         temporary: torch.Tensor
 
     monkeypatch.setattr(
-        loop_graph,
+        graph_staging,
         "_metadata_fields",
         lambda md: {"seq_lens": md.seq_lens, "temporary": md.temporary},
     )
     owner = torch.zeros(4, dtype=torch.int32)
     dummy = Metadata(owner[:2], torch.zeros(2))
-    buffers = loop_graph._FullGraphMetadata(
+    buffers = graph_staging._FullGraphMetadata(
         {"a": dummy, "b": dummy}, {owner.untyped_storage().data_ptr()}
     )
     live = Metadata(owner[:2], torch.ones(2))
@@ -113,7 +113,7 @@ def test_piecewise_graph_keeps_fixed_conv_addresses_and_live_attention():
     pytest.importorskip("vllm")
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 
-    from vllm_rlt.worker.loop_graph import _PiecewiseGraphMetadata
+    from vllm_rlt.models.inkling.graphs import _PiecewiseGraphMetadata
 
     def conv(blocks):
         return InklingSconvMetadata(
@@ -146,7 +146,7 @@ def test_piecewise_graph_borrows_mrv2_table_rows_with_stable_addresses():
 
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 
-    from vllm_rlt.worker.loop_graph import _PiecewiseGraphMetadata
+    from vllm_rlt.models.inkling.graphs import _PiecewiseGraphMetadata
 
     table = torch.arange(6).reshape(3, 2)
     offsets = torch.tensor([0, 0, 0, 3])
@@ -167,7 +167,7 @@ def test_piecewise_graph_borrows_mrv2_table_rows_with_stable_addresses():
 
 def test_graph_input_staging_copies_only_live_stack_blocks():
     pytest.importorskip("vllm")
-    from vllm_rlt.worker.loop_graph import _GraphEntry
+    from vllm_rlt.worker.graph_staging import _GraphEntry
 
     entry = object.__new__(_GraphEntry)
     entry.stack_input_blocks = 2
@@ -182,21 +182,22 @@ def test_graph_input_staging_copies_only_live_stack_blocks():
 
 def test_full_graph_rejects_changed_positions_or_padding_address(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.worker import loop_graph
+    from vllm_rlt.worker import graph_staging
 
-    monkeypatch.setattr(loop_graph, "CUDAGraphWrapper", lambda function, *args: function)
+    monkeypatch.setattr(graph_staging, "CUDAGraphWrapper", lambda function, *args: function)
     owner = SimpleNamespace(positions=torch.arange(4), is_padding=torch.zeros(4, dtype=torch.bool))
     positions = owner.positions[:2]
     padding = owner.is_padding[:2]
     inputs = (torch.zeros(2, 2), None, None, positions, torch.zeros(2))
-    entry = loop_graph._GraphEntry(
+    entry = graph_staging._GraphEntry(
         None,
-        loop_graph.CUDAGraphMode.FULL,
+        graph_staging.CUDAGraphMode.FULL,
         lambda *args: None,
         inputs,
         None,
         None,
         stack_input_blocks=1,
+        positions_index=3,
         padding=padding,
         persistent_inputs=owner,
     )
@@ -311,7 +312,7 @@ def test_decode_padding_chooses_smallest_captured_bucket(rows, expected):
 
 def test_graph_input_layout_ignores_only_singleton_strides():
     pytest.importorskip("vllm")
-    from vllm_rlt.worker.loop_graph import _graph_input_layout
+    from vllm_rlt.worker.graph_staging import _graph_input_layout
 
     captured = torch.empty(1, 1, 16)
     row = torch.empty(1, 4, 16)[:, 1:2].clone()
@@ -352,7 +353,7 @@ def test_warmup_uses_one_core_per_depth_for_every_exit(monkeypatch, variable):
             graphs.entries[mode, (index,), tokens] = object()
 
     monkeypatch.setattr(graphs, "_warm_shape", warm_shape)
-    graphs.warmup(object(), LoopLayout(3, True, True, variable))
+    graphs.warmup(SimpleNamespace(model_state=object()), LoopLayout(3, True, True, variable))
 
     assert shapes == [(n, n, False, targets) for n in (6, 4, 2, 1)] + [
         (2, 128, True, (3,)),
@@ -371,6 +372,7 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
 
+    from vllm_rlt.models.inkling.graphs import InklingGraphState
     from vllm_rlt.worker import loop_graph
     from vllm_rlt.worker.loop_state import loop_execution
 
@@ -395,7 +397,8 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
         get_model=lambda: model,
         input_buffers=inputs,
         vllm_config=None,
-        model_state=None,
+        model_state=InklingGraphState(),
+        _early_uva_release=False,
         block_tables=None,
         attn_groups=None,
         kv_cache_config=None,
@@ -476,7 +479,11 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     from vllm_rlt.worker.loop_state import loop_execution
 
     runner = object.__new__(LoopModelRunner)
-    runner.model = SimpleNamespace(rlt_loop_ops=True, rlt_partition_core_variants=True)
+    from vllm_rlt.models.inkling.adapter import LoopInklingForConditionalGeneration
+
+    runner.model = SimpleNamespace(
+        rlt_loop_ops=True, execution_groups=LoopInklingForConditionalGeneration.execution_groups
+    )
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     runner.vllm_config = SimpleNamespace(lora_config=None, kv_transfer_config=None)
     runner._prepared_batch = runner._loop_completion = None
@@ -843,7 +850,12 @@ def test_large_prefill_grid_preserves_limits_and_counts_compact_separately(monke
             graph.entries[CUDAGraphMode.PIECEWISE, ("compact_core", 1), tokens] = object()
 
     monkeypatch.setattr(graph, "_warm_shape", capture)
-    graph.warmup(SimpleNamespace(_compact_mixed_core=True), LoopLayout(3, True, True, True))
+    from vllm_rlt.models.inkling.graphs import InklingGraphState
+
+    graph.warmup(
+        SimpleNamespace(_compact_mixed_core=True, model_state=InklingGraphState()),
+        LoopLayout(3, True, True, True),
+    )
     assert graph.padded_piecewise_size(129) == 256
     assert graph.padded_piecewise_size(769) == 1024
     assert graph.padded_piecewise_size(1025) is None
@@ -897,7 +909,7 @@ def test_compact_metadata_rebases_whole_groups_and_excludes_padding(monkeypatch)
     tables = torch.arange(4 * 5 * 2).view(4, 5, 2)
     slots = torch.arange(4 * 12).view(4, 12)
     assert state._prepare_compact_core(step, batch, tables, slots, None, None) == {}
-    a, b, c = step.core_group_metadata
+    a, b, c = step.model_payload.core_group_metadata
     assert a["q0"] is a["q0_alias"]
     assert a["conv0"].seq_idx.data_ptr() == state._compact_arange.data_ptr()
     assert built == [3, 4]
@@ -973,7 +985,9 @@ def test_compact_replay_uses_live_depth_slices_and_owns_terminal_outputs(monkeyp
         step = LoopExecution(LoopOp.CORE, spans, store, {}, graphs)
         step.ordered = spans
         step.compact_core = True
-        step.core_group_metadata = tuple({"depth": d} for d in depths)
+        step.model_payload = inkling_state.InklingExecution(
+            core_group_metadata=tuple({"depth": d} for d in depths)
+        )
         inkling_compact_decode.execute_compact_core(adapter, step, torch.arange(bucket), None)
         assert [r[:3] for r in replays[-1][0]] == [
             (d, 2 * j, 2 * j + 2) for j, d in enumerate(depths)
@@ -1185,7 +1199,10 @@ def test_compact_reuses_physical_batch_after_unpacking_live_rows(monkeypatch):
     spans = (LoopSpan("b", 2, 1, 1), LoopSpan("a", 3, 1, 0))
     step = LoopExecution(LoopOp.CORE, spans, {}, {})
     step.compact_core = True
+    from vllm_rlt.models.inkling.graphs import InklingGraphState
+
     runner = object.__new__(LoopModelRunner)
+    runner.model_state = InklingGraphState()
     runner._loop_graphs = SimpleNamespace(padded_compact_size=lambda n: 4)
     descriptor = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 4, None)
     rows = (("a", 0, 3, 1, False), ("b", 1, 2, 1, False))
@@ -1307,7 +1324,9 @@ def test_compact_decode_gather_reuses_views_and_clears_dirty_rows(monkeypatch):
 
             return launch
 
-    monkeypatch.setattr(runner_module, "_gather_block_tables_kernel", Kernel())
+    from vllm_rlt.worker import input_batches
+
+    monkeypatch.setattr(input_batches, "_gather_block_tables_kernel", Kernel())
     runner = object.__new__(runner_module.LoopModelRunner)
     counts = torch.ones((2, 8), dtype=torch.int32)
     tables = SimpleNamespace(
@@ -1339,3 +1358,41 @@ def test_compact_decode_gather_reuses_views_and_clears_dirty_rows(monkeypatch):
     assert calls[0][1][7] is runner.req_states.num_computed_tokens.gpu
     assert calls[0][2]["MASK_SLIDING_WINDOW"] and tables._num_dirty_rows == 2
     assert a[1].shape == (2, 4)
+
+
+def test_singleton_capture_does_not_bind_compact_kv():
+    pytest.importorskip("vllm")
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.models.inkling.graphs import InklingGraphState
+
+    state = InklingGraphState()
+    runner = SimpleNamespace(_compact_mixed_core=True)
+    graphs = SimpleNamespace(decode_sizes=(1,), mode=CUDAGraphMode.FULL_AND_PIECEWISE)
+    state.prepare_capture(runner, graphs)
+    assert state.compact_kv is None
+
+
+def test_dirty_table_abi_mismatch_delegates_to_native(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.worker import input_batches
+    from vllm_rlt.worker.loop_model_runner import LoopModelRunner
+
+    native = object()
+    calls = []
+
+    def gather(indices, *, num_reqs_padded, num_computed_tokens):
+        calls.append((indices, num_reqs_padded, num_computed_tokens))
+        return native
+
+    runner = object.__new__(LoopModelRunner)
+    runner.block_tables = SimpleNamespace(
+        gather_block_tables=gather, slot_mappings=torch.zeros(2, 8)
+    )
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu="computed"))
+    monkeypatch.setattr(input_batches, "_GATHER_ABI", False)
+    batch = SimpleNamespace(
+        num_reqs_after_padding=4, num_tokens_after_padding=4, idx_mapping="rows"
+    )
+    tables, slots = runner._gather_compact_decode_tables(batch)
+    assert calls == [("rows", 4, "computed")] and tables is native and slots.shape == (2, 4)

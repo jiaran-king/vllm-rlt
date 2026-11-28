@@ -261,11 +261,13 @@ class InklingStateHandoff:
         )
 
     def _decode_pool_for(self, step):
-        if not step.decode_slot_capacity or step.prepared_batch is None:
+        if not execution(step).decode_slot_capacity or step.prepared_batch is None:
             return None
         pool = getattr(self, "_decode_state_pool", None)
         if pool is None:
-            pool = self._decode_state_pool = _InklingDecodeStatePool(step.decode_slot_capacity)
+            pool = self._decode_state_pool = _InklingDecodeStatePool(
+                execution(step).decode_slot_capacity
+            )
         return pool
 
     def _continue_core(self, state, prelude_dests=None, *, borrow_bank=False):
@@ -388,3 +390,19 @@ class InklingStateHandoff:
                     (prepared.rows[i][1] for i in indices),
                     prepared.inputs.idx_mapping.index_select(0, rows),
                 )
+
+
+@dataclass(slots=True)
+class InklingExecution:
+    compact_decode: object | None = None
+    compact_cohort_floor: int | None = None
+    core_group_metadata: tuple = ()
+    decode_slot_capacity: int = 0
+    coda_tail_moe: bool = False
+
+
+def execution(step):
+    # Some callers construct a single ordinary step directly.
+    if step.model_payload is None:
+        step.model_payload = InklingExecution()
+    return step.model_payload

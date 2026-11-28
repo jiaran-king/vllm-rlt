@@ -26,7 +26,7 @@ from vllm_rlt.models.inkling.piecewise import (
     _CompactMix,
 )
 from vllm_rlt.models.inkling.sm90_attention import balanced_cohort_floor, cohort_floor
-from vllm_rlt.models.inkling.state import _InklingState
+from vllm_rlt.models.inkling.state import _InklingState, execution
 
 
 def _compact_layers(
@@ -153,7 +153,7 @@ def _compact_layers(
 
 def _full_compact_core(adapter, step, positions, tau):
     model = adapter.model
-    kv = step.compact_decode
+    kv = execution(step).compact_decode
     tokens = positions.numel()
     sources = [step.state[s.request_id].pop(s.token_start) for s in step.ordered]
     first = sources[0]
@@ -183,7 +183,7 @@ def _full_compact_core(adapter, step, positions, tau):
                 bank.stride(0) if bank is not None else 0,
             )
             row += 1
-    floor = step.compact_cohort_floor
+    floor = execution(step).compact_cohort_floor
     if floor is None:
         bound = balanced_cohort_floor(tokens, kv.plans.size(1))
         half = tokens // 2
@@ -238,6 +238,7 @@ def _full_compact_core(adapter, step, positions, tau):
         positions,
         tau,
         rows,
+        positions_index=3,
         stack_input_blocks=0,
         stack_output_blocks=completed + 1,
     )
@@ -266,7 +267,7 @@ def _full_compact_core(adapter, step, positions, tau):
 
 def execute_compact_core(adapter, step, positions, tau):
     graphs = step.graphs
-    if step.compact_decode is not None:
+    if execution(step).compact_decode is not None:
         return _full_compact_core(adapter, step, positions, tau)
     if graphs is None or not graphs.can_run_compact(positions.numel()):
         return _eager_compact_core(adapter, step, positions, tau)
@@ -276,7 +277,7 @@ def execute_compact_core(adapter, step, positions, tau):
     for index, ((depth, terminal), spans) in enumerate(
         groupby(step.ordered, attrgetter("depth", "last_core"))
     ):
-        metadata = step.core_group_metadata[index]
+        metadata = execution(step).core_group_metadata[index]
         spans = tuple(spans)
         state = _InklingState.concatenate(
             [step.state[span.request_id].pop(span.token_start) for span in spans]
@@ -323,6 +324,7 @@ def execute_compact_core(adapter, step, positions, tau):
             tau,
             tags,
             bindings,
+            positions_index=3,
             stack_input_blocks=blocks + 1,
             stack_output_blocks=completed + 1,
         )

@@ -114,7 +114,9 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
 
             return refresh
 
-    monkeypatch.setattr(runner_module, "_prepare_rows", InputKernel())
+    from vllm_rlt.worker import ordinary_inputs
+
+    monkeypatch.setattr(ordinary_inputs, "_prepare_rows", InputKernel())
     if device == "cpu":
         # The pinned SConv primitive is CUDA-only. Exercise its persistent
         # output-buffer contract on CPU and the real implementation on H20.

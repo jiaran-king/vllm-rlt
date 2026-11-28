@@ -253,7 +253,9 @@ def test_full_compact_result_retires_its_incoming_ordinary_frame(monkeypatch):
 
     step = LoopExecution(LoopOp.CORE, spans, states, {}, SimpleNamespace(run=replay))
     step.ordered = spans
-    step.compact_decode = SimpleNamespace(plans=torch.empty(1, 3))
+    step.model_payload = inkling_state.InklingExecution(
+        compact_decode=SimpleNamespace(plans=torch.empty(1, 3))
+    )
     adapter = SimpleNamespace(model=SimpleNamespace(loop_core=range(1), block_size=1))
     monkeypatch.setattr(
         inkling_compact_decode, "async_tensor_h2d", lambda data, *, device: torch.as_tensor(data)

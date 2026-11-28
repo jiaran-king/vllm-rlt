@@ -21,6 +21,8 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_rlt.core.loop import LoopLayout
+from vllm_rlt.models.inkling.graphs import InklingGraphState
+from vllm_rlt.models.inkling.state import execution
 from vllm_rlt.worker.loop_state import loop_execution
 
 _sconv_sequence_metadata = ContextVar("rlt_sconv_sequence_metadata", default=None)
@@ -102,7 +104,7 @@ def _bind_inkling_metadata(bindings, tables, slots, seq_idx, query_start, geomet
     return metadata
 
 
-class LoopInklingModelState(DefaultModelState):
+class LoopInklingModelState(InklingGraphState, DefaultModelState):
     def bind_uniform_buffers(self, batch, inputs, tables):
         # OrdinaryInputBuilder and MRv2's gather write these same device buffers
         # on each submit. Retire cached views when the backing tables change.
@@ -305,8 +307,8 @@ class LoopInklingModelState(DefaultModelState):
     def _prepare_compact_core(
         self, step, input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config
     ):
-        if step.compact_decode is not None:
-            return step.compact_decode.metadata(step.padded_tokens)
+        if execution(step).compact_decode is not None:
+            return execution(step).compact_decode.metadata(step.padded_tokens)
         # A compact group only splits at whole requests. Sequence lengths and
         # physical cache tables are views of the original MRv2 batch.
         if not hasattr(self, "_compact_layers"):
@@ -396,5 +398,5 @@ class LoopInklingModelState(DefaultModelState):
                 _bind_inkling_metadata(selected, tables, slots, seq_idx, query_start, geometry)
             )
             req_start = req_end
-        step.core_group_metadata = tuple(group_metadata)
+        execution(step).core_group_metadata = tuple(group_metadata)
         return {}

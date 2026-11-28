@@ -14,6 +14,7 @@ from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 
 from vllm_rlt.models.inkling.hopper_recurrent import project_streams
+from vllm_rlt.models.inkling.state import execution
 
 
 @dataclass
@@ -354,7 +355,9 @@ def execute_compact_core(adapter, step, positions, tau):
     groups = []
     offset = 0
     variants = groupby(step.ordered, attrgetter("depth", "last_core"))
-    for ((depth, final), spans), metadata in zip(variants, step.core_group_metadata, strict=True):
+    for ((depth, final), spans), metadata in zip(
+        variants, execution(step).core_group_metadata, strict=True
+    ):
         spans = tuple(spans)
         states = [step.state[span.request_id].pop(span.token_start) for span in spans]
         state = type(states[0]).concatenate(states)

@@ -1,5 +1,6 @@
 """Execute the registered Inkling PRELUDE, CORE and CODA operations."""
 
+from collections import defaultdict
 from contextvars import ContextVar
 from types import MethodType
 
@@ -16,7 +17,8 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.models.base import ExecutionGroup
 from vllm_rlt.models.inkling.compact_decode import execute_compact_core
 from vllm_rlt.models.inkling.core_routes import prepare_routes
 from vllm_rlt.models.inkling.hopper_recurrent import bind_recurrent_kernels
@@ -25,7 +27,13 @@ from vllm_rlt.models.inkling.metadata import LoopInklingModelState
 from vllm_rlt.models.inkling.mixed_core import (
     execute_mixed_core,
 )
-from vllm_rlt.models.inkling.state import InklingStateHandoff, _InklingBatchState, _InklingState
+from vllm_rlt.models.inkling.state import (
+    InklingExecution,
+    InklingStateHandoff,
+    _InklingBatchState,
+    _InklingState,
+    execution,
+)
 from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
 _coda_tail_padding = ContextVar("rlt_coda_tail_padding", default=None)
@@ -65,6 +73,68 @@ class LoopInklingForConditionalGeneration(
     rlt_loop_ops = True
     rlt_graph_warmup = True
     rlt_partition_core_variants = True
+
+    @staticmethod
+    def execution_groups(runner, plan):
+        op = plan.op
+        groups: dict[tuple | int | str, list[LoopSpan]] = defaultdict(list)
+        request_lanes: dict[str, int] = defaultdict(int)
+        contains_prefill = any(span.prefill for span in plan.spans)
+        compact_core = (
+            op is LoopOp.CORE
+            and runner._compact_mixed_core
+            and runner.fast_prefill is None
+            and not plan.scheduled_spec_decode_tokens
+            and runner._can_reuse_inputs(plan.spans)
+            and len({span.request_id for span in plan.spans}) == len(plan.spans)
+            and len({span.depth for span in plan.spans}) > 1
+        )
+        pack_core = runner._mixed_core or (runner._packed_prefill and contains_prefill)
+        if op is LoopOp.CORE and runner.vllm_config.kv_transfer_config is None:
+            # Build real request and attention metadata per variant through MRv2.
+            pack_core = False
+        ordinary_core = (
+            (runner._merge_decode_core or runner._merge_prefill_core or runner._decode_state_slots)
+            and runner.parallel_config.tensor_parallel_size == 1
+            and runner.vllm_config.kv_transfer_config is None
+            and runner.vllm_config.lora_config is None
+            and runner._can_reuse_inputs(plan.spans)
+        )
+        ordinary_decode = (
+            ordinary_core
+            and not contains_prefill
+            and all(span.token_count == 1 for span in plan.spans)
+        )
+        merge_core = op is LoopOp.CORE and (
+            (runner._merge_decode_core and ordinary_decode)
+            or (runner._merge_prefill_core and ordinary_core and contains_prefill)
+        )
+        for span in plan.spans:
+            if compact_core:
+                key = 0
+            elif op is LoopOp.CORE and not pack_core:
+                key = span.depth, span.last_core and not merge_core, span.propose_draft
+            elif op is LoopOp.CORE and span.prefill and runner._packed_prefill:
+                key = 0
+            else:
+                key = request_lanes[span.request_id]
+                request_lanes[span.request_id] += 1
+            groups[key].append(span)
+
+        result = []
+        for spans in groups.values():
+            payload = InklingExecution(
+                coda_tail_moe=op is LoopOp.CODA and runner.model_state.coda_tail_enabled(runner)
+            )
+            merged = (
+                not compact_core
+                and merge_core
+                and any(span.last_core != spans[0].last_core for span in spans[1:])
+            )
+            if ordinary_decode and runner._decode_state_slots:
+                payload.decode_slot_capacity = runner.max_num_reqs
+            result.append(ExecutionGroup(tuple(spans), merged, compact_core, payload))
+        return result
 
     @staticmethod
     def get_model_state_cls():
@@ -187,7 +257,7 @@ class LoopInklingForConditionalGeneration(
             proposal = step.ordered[0].propose_draft
             conv = (
                 conv_metadata(model.layers[core.start].conv_states[depth])
-                if step.merged_core and not step.decode_slot_capacity
+                if step.merged_core and not execution(step).decode_slot_capacity
                 else None
             )
             if conv is not None:
@@ -252,7 +322,7 @@ class LoopInklingForConditionalGeneration(
 
     def _coda_mlp_padding(self, step, positions):
         if (
-            not step.coda_tail_moe
+            not execution(step).coda_tail_moe
             or step.op is not LoopOp.CODA
             or positions.numel() < 256
             or not any(span.prefill for span in step.ordered)
@@ -359,6 +429,7 @@ class LoopInklingForConditionalGeneration(
             positions,
             tau,
             coda_padding,
+            positions_index=3,
             stack_input_blocks=blocks + 1,
             stack_output_blocks=0 if step.op is LoopOp.CODA else completed + 1,
         )
