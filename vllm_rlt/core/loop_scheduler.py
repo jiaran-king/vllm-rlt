@@ -448,9 +448,15 @@ class LoopScheduler(SchedulerInterface):
                         running += 1
                         if not budget or len(selected) == self.max_num_seqs:
                             break
-        if self.coalesce_boundaries and selected:
-            self._boundary_since.pop(op, None)
-        return selected, op if selected else None
+        if selected:
+            if self.coalesce_boundaries:
+                self._boundary_since.pop(op, None)
+            return selected, op
+        if op is prelude and ready:
+            # Page growth failed. Dispatch work with existing pages, rechecking
+            # its owner because the reservation attempt could have preempted it.
+            return self._select_spans(throttle_prefills, reserved_only=True)
+        return [], None
 
     def _coalesced_op(self, ready, reserve, running, default):
         prelude, core, coda = LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA
@@ -520,7 +526,7 @@ class LoopScheduler(SchedulerInterface):
             return coda, None, None
         return default, None, None
 
-    def _select_spans(self, throttle_prefills):
+    def _select_spans(self, throttle_prefills, *, reserved_only=False):
         selected: list[tuple[_RequestState, LoopSpan]] = []
         selected_op = None
         selected_depth = None
@@ -530,6 +536,11 @@ class LoopScheduler(SchedulerInterface):
             work.prefill and work.next_op is LoopOp.CORE for _, work in ready
         )
         first = self._choose_first_span(ready)
+        if reserved_only:
+            if not ready:
+                return [], None
+            first = first or ready[0]
+            align_core_depth |= self.coalesce_boundaries and not self._coalesce_mixed
         if first is not None:
             state, work = first
             selected_op = work.next_op
@@ -561,6 +572,8 @@ class LoopScheduler(SchedulerInterface):
                 ):
                     continue
                 if work is None:
+                    if reserved_only:
+                        continue
                     work = self._reserve_span(state, budget, selected)
                     if work is None:
                         continue

@@ -892,3 +892,24 @@ def test_decode_frame_keeps_plan_deltas_independent_and_honors_pause_and_abort(
     last = scheduler.schedule()
     assert [(s.request_id, s.depth) for s in last.spans] == [("right", 2)]
     assert last.finished_req_ids == {"left"}
+
+
+@pytest.mark.parametrize("coalesce", (False, True))
+def test_failed_decode_page_growth_runs_an_already_reserved_core(scheduler_factory, coalesce):
+    scheduler = scheduler_factory(coalesce=coalesce)
+    for req_id, depth in (("blocked", 1), ("owner", 2)):
+        scheduler.add_request(request(req_id, depth, prompt=[1, 2, 3, 4], max_tokens=5))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    owner = scheduler._states["owner"]
+    work = scheduler._reserve_span(owner, 1, [])
+    prelude = scheduler._make_span(owner.request, work, LoopOp.PRELUDE)
+    scheduler._advance(work, LoopOp.PRELUDE, prelude, exited=False)
+    pool = scheduler.kv.block_pool
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    try:
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and [s.request_id for s in plan.spans] == ["owner"]
+        assert not plan.finished_req_ids
+    finally:
+        pool.free_blocks(held)
