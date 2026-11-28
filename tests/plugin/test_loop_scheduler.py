@@ -29,6 +29,10 @@ def scheduler_factory():
         finish_decode_token=False,
         coalesce=False,
         compact=False,
+        num_blocks=64,
+        max_model_len=64,
+        max_num_seqs=4,
+        token_budget=16,
         core_layers=12,
         capture_sizes=(),
     ):
@@ -49,12 +53,12 @@ def scheduler_factory():
             ),
             parallel_config=SimpleNamespace(tensor_parallel_size=1),
             scheduler_config=SimpleNamespace(
-                max_num_seqs=4,
-                max_num_batched_tokens=16,
+                max_num_seqs=max_num_seqs,
+                max_num_batched_tokens=token_budget,
                 async_scheduling=async_scheduling,
                 long_prefill_token_threshold=long_prefill_token_threshold,
             ),
-            model_config=SimpleNamespace(hf_text_config=text, max_model_len=64),
+            model_config=SimpleNamespace(hf_text_config=text, max_model_len=max_model_len),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             additional_config={
                 "rlt_wavefront_prefill": wavefront,
@@ -72,7 +76,7 @@ def scheduler_factory():
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
         group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
-        return scheduler_cls(config, KVCacheConfig(64, [], [group]), None, 4, 4)
+        return scheduler_cls(config, KVCacheConfig(num_blocks, [], [group]), None, 4, 4)
 
     return make
 
@@ -898,14 +902,183 @@ def test_step_ids_survive_copied_plans_and_empty_polls(scheduler_factory):
     assert not scheduler._in_flight and scheduler._states["a"].request.num_computed_tokens == 3
 
 
-def test_explicit_full_depth_can_replay_but_shallow_history_cannot(scheduler_factory):
-    scheduler = scheduler_factory()
-    for depth in (1, 3):
-        scheduler.add_request(request(str(depth), loops=depth))
-    for _ in range(5):
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_preemption_rebuilds_saved_positions_at_their_original_depth(
+    scheduler_factory, async_scheduling, depth
+):
+    scheduler = scheduler_factory(async_scheduling, prefill_lookahead=True)
+    req = request("replay", depth, max_tokens=5)
+    scheduler.add_request(req)
+    while req.num_output_tokens < 4:
+        complete(scheduler, scheduler.schedule(), token=100 + req.num_output_tokens)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    passes, emitted = [], []
+    for _ in range(30):
+        plan = scheduler.schedule()
+        (span,) = plan.spans
+        if plan.scheduled_new_reqs:
+            assert plan.scheduled_new_reqs[0].prefill_token_ids == [1, 2, 3, 100, 101, 102, 103]
+        if plan.op is LoopOp.CORE:
+            passes.append((span.token_start, span.token_count, span.prefill, span.depth))
+        for group in complete(scheduler, plan, token=104).values():
+            emitted.extend(token for row in group.outputs for token in row.new_token_ids)
+        if req.is_finished():
+            break
+    assert passes == [(0, 3, True, i) for i in range(3)] + [
+        (pos, 1, False, i) for pos in range(3, 7) for i in range(depth)
+    ]
+    assert emitted == [104] and list(req.output_token_ids) == [100, 101, 102, 103, 104]
+
+
+def test_zero_threshold_replays_saved_ouro_positions_without_sampling(scheduler_factory):
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory(ouro=True)
+    req = request("zero", threshold=0.0, max_tokens=5)
+    scheduler.add_request(req)
+
+    def execute(plan):
+        (span,) = plan.spans
+        exited = span.depth if span.check_exit else None
+        scheduler.update_from_output(
+            plan,
+            LoopModelRunnerOutput(
+                req_ids=[req.request_id],
+                sampled_token_ids=[[42] if span.sample or exited is not None else []],
+                exit_depths=(exited,),
+            ),
+        )
+
+    while req.num_output_tokens < 4:
+        execute(scheduler.schedule())
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    saved = []
+    while not req.is_finished():
+        plan = scheduler.schedule()
+        (span,) = plan.spans
+        if not span.prefill and span.token_start < 6:
+            saved.append(
+                (span.token_start, span.depth, span.last_core, span.sample, span.check_exit)
+            )
+        execute(plan)
+    assert saved == [(pos, 0, True, False, False) for pos in (3, 4, 5)]
+    assert list(req.output_token_ids) == [42] * 5
+
+
+def test_shallow_replay_cannot_borrow_full_depth_kv_for_generated_ids(scheduler_factory):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(prefix=True)
+    prompt = [1, 2, 3, 4]
+    donor = request("donor", prompt=prompt + [42] * 4, max_tokens=1, block_hasher=hasher)
+    scheduler.add_request(donor)
+    while not donor.is_finished():
         complete(scheduler, scheduler.schedule())
-    assert not scheduler._can_replay(scheduler._states["1"].request)
-    assert scheduler._can_replay(scheduler._states["3"].request)
+    shallow = request("short", 1, prompt=prompt, max_tokens=6, block_hasher=hasher)
+    scheduler.add_request(shallow)
+    while shallow.num_output_tokens < 5:
+        complete(scheduler, scheduler.schedule())
+    scheduler._preempt(scheduler._states["short"])
+    assert scheduler.kv.get_computed_blocks(shallow)[1] == 8
+    replay = scheduler.schedule()
+    (span,) = replay.spans
+    assert replay.scheduled_new_reqs[0].num_computed_tokens == 4
+    assert (span.token_start, span.token_count, span.prefill) == (4, 1, False)
+    complete(scheduler, replay)
+    core = scheduler.schedule()
+    assert core.op is LoopOp.CORE and core.spans[0].last_core and not core.spans[0].sample
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_two_pages_finish_both_fixed_depth_requests(scheduler_factory, async_scheduling):
+    scheduler = scheduler_factory(
+        async_scheduling,
+        coalesce=True,
+        num_blocks=3,
+        max_num_seqs=2,
+        max_model_len=8,
+        token_budget=8,
+    )
+    requests = [request(str(d), d, prompt=[1, 2, 3, 4], max_tokens=3) for d in (1, 2)]
+    for req in requests:
+        scheduler.add_request(req)
+    for _ in range(40):
+        plan = scheduler.schedule()
+        assert plan.spans
+        complete(scheduler, plan)
+        if not scheduler.get_num_unfinished_requests():
+            break
+    assert [r.num_output_tokens for r in requests] == [3, 3]
+    assert [r.num_preemptions for r in requests] == [0, 1]
+    assert scheduler.kv.block_pool.get_num_free_blocks() == 2
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_two_pages_abort_one_unreplayable_gate_history(scheduler_factory, async_scheduling):
+    from vllm.v1.engine import FinishReason
+
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory(async_scheduling, ouro=True, num_blocks=3)
+    requests = [request(str(d), threshold=0.5, max_tokens=4) for d in (1, 2)]
+    for req in requests:
+        scheduler.add_request(req)
+    errors = []
+    for _ in range(36):
+        plan = scheduler.schedule()
+        exits = tuple(
+            s.depth if s.check_exit and s.depth + 1 == int(s.request_id) else None
+            for s in plan.spans
+        )
+        result = LoopModelRunnerOutput(
+            req_ids=list(plan.num_scheduled_tokens),
+            sampled_token_ids=[
+                [42] if s.sample or e is not None else [] for s, e in zip(plan.spans, exits)
+            ],
+            exit_depths=exits,
+        )
+        outputs = scheduler.update_from_output(plan, result)
+        if not plan.spans:
+            (row,) = outputs[0].outputs
+            assert row.finish_reason == FinishReason.ERROR
+            assert row.error.code == "kv_cache_exhausted"
+            assert not row.new_token_ids and plan.finished_req_ids == {row.request_id}
+            errors.append(row.request_id)
+        if not scheduler.get_num_unfinished_requests():
+            break
+    assert len(errors) == 1
+    assert sorted(r.num_output_tokens for r in requests) == [2, 4]
+    assert all(r.is_finished() and r.num_preemptions == 0 for r in requests)
+    assert scheduler.kv.block_pool.get_num_free_blocks() == 2
+
+
+def test_denied_growth_waits_for_a_receipt_that_frees_pages(scheduler_factory):
+    scheduler = scheduler_factory(True, num_blocks=3)
+    for name, prompt, output in (("blocked", [1, 2, 3, 4], 3), ("finishing", [5, 6, 7], 2)):
+        scheduler.add_request(request(name, 1, prompt=prompt, max_tokens=output))
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    coda = scheduler.schedule()
+    complete(scheduler, coda)
+    # Reserve and launch the other row's final token before trying to grow
+    # the blocked row. Its pages remain owned until its CODA receipt.
+    owner = scheduler._states["finishing"]
+    assert scheduler._reserve_span(owner, 1, []) is not None
+    for _ in range(2):
+        plan = scheduler.schedule()
+        assert list(plan.num_scheduled_tokens) == ["finishing"]
+        complete(scheduler, plan)
+    coda = scheduler.schedule()
+    assert coda.op is LoopOp.CODA
+    poll = scheduler.schedule()
+    assert not poll.spans and not poll.finished_req_ids and not complete(scheduler, poll)
+    complete(scheduler, coda)
+    resumed = scheduler.schedule()
+    assert resumed.op is LoopOp.PRELUDE and resumed.num_scheduled_tokens == {"blocked": 1}
 
 
 def test_kv_page_reuse_matches_native_allocations_and_sliding_eviction(scheduler_factory):

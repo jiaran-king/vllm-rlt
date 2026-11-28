@@ -194,6 +194,7 @@ class LoopScheduler(SchedulerInterface):
         self._states: dict[str, _RequestState] = {}
         self._schedule_step = 0
         self._decode_frame = None
+        self._kv_blocked: _RequestState | None = None
         self._in_flight: dict[int, list[_Submission]] = {}
         self._finished: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
@@ -306,6 +307,24 @@ class LoopScheduler(SchedulerInterface):
             selected, selected_op = self._select_ordinary(throttle_prefills)
         else:
             selected, selected_op = self._select_spans(throttle_prefills)
+        blocked, self._kv_blocked = self._kv_blocked, None
+        if blocked is not None and not selected and not self._in_flight:
+            # Every attempted append failed, including replayable preemption.
+            # No reserved op or outstanding receipt can release another page.
+            request = blocked.request
+            request.status = RequestStatus.FINISHED_ERROR
+            self._rejected_by_client[request.client_index].append(
+                EngineCoreOutput(
+                    request.request_id,
+                    [],
+                    finish_reason=FinishReason.ERROR,
+                    error=RequestError(
+                        code="kv_cache_exhausted",
+                        message="Insufficient KV cache to advance the request after preemption.",
+                    ),
+                )
+            )
+            self._release_finished(blocked)
         output = self._new_output(selected_op)
         output.spans = tuple(span for _, span in selected)
         cached = output.scheduled_cached_reqs
@@ -891,6 +910,7 @@ class LoopScheduler(SchedulerInterface):
             propose_draft=(
                 self.self_speculation
                 and not work.prefill
+                and work.produces_token
                 and op is LoopOp.CORE
                 and work.next_depth == 0
                 and not work.tentative
@@ -923,7 +943,11 @@ class LoopScheduler(SchedulerInterface):
             last = next(reversed(state.spans.values()))
             start = last.start + last.count
         elif not state.known_to_worker and start == 0:
-            hit_blocks, hit_count, _ = self.kv.get_computed_blocks(request)
+            # Only the original prompt has checkpoint-depth KV. A cached full-
+            # depth prefix from another request may include our generated IDs.
+            hit_blocks, hit_count, _ = self.kv.get_computed_blocks(
+                request, max_cache_hit_length=request.num_prompt_tokens
+            )
         start += hit_count
         input_token = (
             self._lookahead_token(state)
@@ -933,7 +957,9 @@ class LoopScheduler(SchedulerInterface):
         pending = self._pending_coda(state)
         produces_token = input_token is not None or (pending is not None and not pending.prefill)
         count = 1 if produces_token else min(budget, request.num_tokens - start)
-        if start < request.num_prompt_tokens:
+        prefill = start < request.num_prompt_tokens
+        if prefill:
+            count = min(count, request.num_prompt_tokens - start)
             prefill_limit = (
                 self.prefill_chunk_size
                 if self.wavefront_prefill
@@ -941,6 +967,10 @@ class LoopScheduler(SchedulerInterface):
             )
             if prefill_limit:
                 count = min(count, prefill_limit)
+        elif count > 1:
+            # MRv2 holds the saved IDs in prefill_token_ids. Rebuild each
+            # generated position at its decode depth; sample only at the tail.
+            count = 1
         if count < 1:
             return None
         reserve = start + count - request.num_computed_tokens - hit_count
@@ -954,7 +984,7 @@ class LoopScheduler(SchedulerInterface):
                 new_computed_blocks=hit_blocks,
                 delay_cache_blocks=True,
             )
-            if (
+            while (
                 blocks is None
                 and pending is None
                 and request.status == RequestStatus.RUNNING
@@ -968,6 +998,8 @@ class LoopScheduler(SchedulerInterface):
                     delay_cache_blocks=True,
                 )
             if blocks is None:
+                if self._kv_blocked is None or request.status == RequestStatus.RUNNING:
+                    self._kv_blocked = state
                 return None
 
             if self._page_sizes:
@@ -985,13 +1017,18 @@ class LoopScheduler(SchedulerInterface):
             )
         request.num_computed_tokens += hit_count
         request.status = RequestStatus.RUNNING
-        prefill = start < request.num_prompt_tokens or not state.known_to_worker
         params = request.loop_params
         depth_limit = self.layout.num_loops
         adaptive = False
         if not prefill:
             depth_limit = params.target_loops or params.max_loops or depth_limit
             adaptive = params.exit_threshold is not None and params.exit_threshold < 1.0
+            if adaptive and not produces_token and start + count < request.num_tokens:
+                # Saved positions have a deterministic exit. Rebuild their KV
+                # without advancing the sampler for tokens we already own.
+                if params.exit_threshold == 0.0:
+                    depth_limit = params.min_loops or 1
+                adaptive = False
         state.spans[start] = _SpanProgress(
             start,
             count,
@@ -1014,6 +1051,7 @@ class LoopScheduler(SchedulerInterface):
                 victim is waiting
                 or request.status != RequestStatus.RUNNING
                 or victim.in_flight
+                or victim.spans
                 or request.request_id in selected_ids
                 or not self._can_replay(request)
             ):
@@ -1023,12 +1061,15 @@ class LoopScheduler(SchedulerInterface):
         return False
 
     def _can_replay(self, request: LoopRequest) -> bool:
-        # Replay recomputes the generated prefix at the checkpoint's full depth.
+        # The first output was sampled from the full-depth prompt. Only
+        # subsequent outputs have a committed decode position to reconstruct.
         params = request.loop_params
         return (
-            not request.num_output_tokens
-            or params.target_loops == self.layout.num_loops
-            or params == type(params)()
+            request.num_output_tokens <= 1
+            or params.exit_threshold is None
+            or params.exit_threshold == 0.0
+            or params.exit_threshold >= 1.0
+            or (params.min_loops or 1) == (params.max_loops or self.layout.num_loops)
         )
 
     def _preempt(self, state):
