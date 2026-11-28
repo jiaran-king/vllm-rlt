@@ -14,7 +14,7 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
-    from vllm_rlt.models import inkling_plugin as inkling
+    from vllm_rlt.models.inkling import metadata as inkling_metadata
     from vllm_rlt.worker import loop_model_runner as runner_module
     from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
@@ -126,10 +126,10 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
             seq_idx[:actual] = rows
             query_start[:actual] = offsets[rows]
 
-        monkeypatch.setattr(inkling, "sconv_seq_metadata", sconv)
+        monkeypatch.setattr(inkling_metadata, "sconv_seq_metadata", sconv)
 
     groups = object()
-    model_state = object.__new__(inkling.LoopInklingModelState)
+    model_state = object.__new__(inkling_metadata.LoopInklingModelState)
     model_state._bound_attn_groups = groups
     model_state._ordinary_bindings = [(0, ("attn",), False), (1, ("conv",), True)]
     model_state._ordinary_conv = SimpleNamespace(

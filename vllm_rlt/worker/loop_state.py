@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
     from vllm_rlt.models.base import PackedLoopState
-    from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
+    from vllm_rlt.models.inkling.compact_kv import CompactDecodeKV
     from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan

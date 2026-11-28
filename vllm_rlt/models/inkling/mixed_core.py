@@ -13,7 +13,7 @@ from vllm.models.inkling2.nvidia.lora import add_linear_lora
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 
-from vllm_rlt.models.inkling_hopper_recurrent import project_streams
+from vllm_rlt.models.inkling.hopper_recurrent import project_streams
 
 
 @dataclass

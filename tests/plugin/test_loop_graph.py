@@ -15,7 +15,7 @@ def test_humming_alignment_and_residency_match_the_gemm_at_tile_boundaries():
     pytest.importorskip("vllm")
     from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
 
-    from vllm_rlt.models.inkling_hopper_tuning import tune_humming_experts
+    from vllm_rlt.models.inkling.hopper_tuning import tune_humming_experts
 
     def policy(m, k):
         return {
@@ -213,11 +213,8 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(monkeyp
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.inkling_plugin import (
-        LoopInklingModelState,
-        _InklingBatchState,
-        _InklingState,
-    )
+    from vllm_rlt.models.inkling.metadata import LoopInklingModelState
+    from vllm_rlt.models.inkling.state import _InklingBatchState, _InklingState
     from vllm_rlt.worker.loop_model_runner import LoopModelRunner
     from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
@@ -537,7 +534,7 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
 
 def test_decode_state_slots_gather_by_mrv2_order_and_preserve_live_positions():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling_plugin import _InklingDecodeStatePool, _InklingState
+    from vllm_rlt.models.inkling.state import _InklingDecodeStatePool, _InklingState
 
     source = torch.tensor([10, 20]).reshape(1, 2, 1).expand(3, 2, 1)
     first = _InklingState(source, source[0], source[:1], None, 1, 2)
@@ -560,7 +557,8 @@ def test_decode_state_slots_gather_by_mrv2_order_and_preserve_live_positions():
 @pytest.mark.parametrize("prefill_count", (1, 4))
 def test_merged_core_stages_both_routes_in_one_transfer(monkeypatch, prefill_count):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import inkling_plugin
+    from vllm_rlt.models.inkling import adapter as inkling_adapter
+    from vllm_rlt.models.inkling import state as inkling_state
 
     transfers = []
 
@@ -568,7 +566,7 @@ def test_merged_core_stages_both_routes_in_one_transfer(monkeypatch, prefill_cou
         transfers.append((indices, device, dtype))
         return torch.tensor(indices, dtype=dtype)
 
-    monkeypatch.setattr(inkling_plugin, "async_tensor_h2d", transfer)
+    monkeypatch.setattr(inkling_state, "async_tensor_h2d", transfer)
     step = SimpleNamespace(
         ordered=(
             LoopSpan("a", 5, 1, 0, last_core=True),
@@ -576,7 +574,7 @@ def test_merged_core_stages_both_routes_in_one_transfer(monkeypatch, prefill_cou
             LoopSpan("c", 9, 1, 0, last_core=True),
         )
     )
-    continuing, terminal = inkling_plugin.LoopInklingForConditionalGeneration._prepare_core_routes(
+    continuing, terminal = inkling_adapter.LoopInklingForConditionalGeneration._prepare_core_routes(
         step, "cuda"
     )
     continuing_rows = list(range(1, prefill_count + 1))
@@ -595,7 +593,7 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.inkling_plugin import LoopInklingModelState
+    from vllm_rlt.models.inkling.metadata import LoopInklingModelState
     from vllm_rlt.worker.loop_model_runner import LoopModelRunner
     from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
@@ -666,7 +664,8 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
 )
 def test_routed_state_reuse_requires_the_complete_frame_in_order(rows, physical_tokens, reuse):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling_plugin import LoopInklingForConditionalGeneration, _InklingState
+    from vllm_rlt.models.inkling.adapter import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling.state import _InklingState
 
     stack = torch.arange(16).reshape(2, 8, 1)
     frame = _InklingState(stack, stack[0], stack[:1], None, 0, 0)
@@ -738,7 +737,7 @@ def test_inkling_metadata_disables_only_its_unused_flash_attention_schedule(monk
     from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.inkling_plugin import LoopInklingModelState
+    from vllm_rlt.models.inkling.metadata import LoopInklingModelState
 
     relative = object.__new__(Inkling2AttentionMetadataBuilder)
     relative.aot_schedule = True
@@ -765,7 +764,7 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
         InklingSconvMetadataBuilder,
     )
 
-    from vllm_rlt.models.inkling_plugin import (
+    from vllm_rlt.models.inkling.metadata import (
         _sconv_sequence_metadata,
         _share_sconv_sequence_metadata,
     )
@@ -857,7 +856,7 @@ def test_compact_metadata_rebases_whole_groups_and_excludes_padding(monkeypatch)
     pytest.importorskip("vllm")
     import numpy as np
 
-    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.models.inkling import metadata as inkling_metadata
     from vllm_rlt.worker.loop_state import LoopExecution
 
     def conv_map(offsets, nreq, ntok, seq_idx, starts, physical):
@@ -867,9 +866,9 @@ def test_compact_metadata_rebases_whole_groups_and_excludes_padding(monkeypatch)
         starts.copy_(torch.repeat_interleave(offsets[:-1], counts))
         built.append(ntok)
 
-    monkeypatch.setattr(ink, "sconv_seq_metadata", conv_map)
+    monkeypatch.setattr(inkling_metadata, "sconv_seq_metadata", conv_map)
     built = []
-    state = object.__new__(ink.LoopInklingModelState)
+    state = object.__new__(inkling_metadata.LoopInklingModelState)
     state._compact_layers = [
         [(0, ("q0", "q0_alias"), False), (1, ("conv0",), True)],
         [(2, ("q1",), False), (3, ("conv1",), True)],
@@ -919,7 +918,9 @@ def test_compact_metadata_rebases_whole_groups_and_excludes_padding(monkeypatch)
 
 def test_compact_replay_uses_live_depth_slices_and_owns_terminal_outputs(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.models.inkling import compact_decode as inkling_compact_decode
+    from vllm_rlt.models.inkling import piecewise as inkling_piecewise
+    from vllm_rlt.models.inkling import state as inkling_state
     from vllm_rlt.worker.loop_state import LoopExecution
 
     bucket = 8
@@ -927,12 +928,12 @@ def test_compact_replay_uses_live_depth_slices_and_owns_terminal_outputs(monkeyp
     shared_output = torch.empty(1, bucket, 1)
     graphs = SimpleNamespace(can_run_compact=lambda tokens: tokens == bucket)
 
-    monkeypatch.setattr(ink, "_compact_conv_bindings", lambda *args: None)
+    monkeypatch.setattr(inkling_compact_decode, "_compact_conv_bindings", lambda *args: None)
 
     def run(variant, step, compute, stack, inputs, bank, positions, tau, tags, bindings, **kwargs):
         mask = tags.bitwise_and(1).bool()
         assert variant == ("compact_core", 1)
-        groups = ink._compact_groups.get()
+        groups = inkling_piecewise._compact_groups.get()
         observed = [(depth, rows.start, rows.stop, md) for depth, rows, md in groups]
         replays.append((observed, mask.tolist()))
         assert torch.count_nonzero(stack[:, observed[-1][2] :]) == 0
@@ -960,7 +961,7 @@ def test_compact_replay_uses_live_depth_slices_and_owns_terminal_outputs(monkeyp
         for j, span in enumerate(spans):
             stack = torch.full((4, 2, 1), j + 1, dtype=torch.bfloat16)
             store[span.request_id] = {
-                0: ink._InklingState(
+                0: inkling_state._InklingState(
                     stack,
                     stack[0].clone(),
                     stack[:1],
@@ -973,7 +974,7 @@ def test_compact_replay_uses_live_depth_slices_and_owns_terminal_outputs(monkeyp
         step.ordered = spans
         step.compact_core = True
         step.core_group_metadata = tuple({"depth": d} for d in depths)
-        ink.execute_compact_core(adapter, step, torch.arange(bucket), None)
+        inkling_compact_decode.execute_compact_core(adapter, step, torch.arange(bucket), None)
         assert [r[:3] for r in replays[-1][0]] == [
             (d, 2 * j, 2 * j + 2) for j, d in enumerate(depths)
         ]
@@ -997,7 +998,7 @@ def test_compact_conv_replays_new_depths_and_preserves_unowned_cache():
     import numpy as np
     from vllm.models.inkling2.nvidia.ops.sconv import short_conv
 
-    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.models.inkling import piecewise as inkling_piecewise
 
     device = torch.device("cuda")
     tokens, channels = 8, 64
@@ -1042,14 +1043,14 @@ def test_compact_conv_replays_new_depths_and_preserves_unowned_cache():
             start += count
         tags.copy_(torch.from_numpy(routes))
         pos.copy_(positions)
-        bindings.copy_(ink._compact_conv_bindings(model, groups, device))
+        bindings.copy_(inkling_piecewise._compact_conv_bindings(model, groups, device))
         return groups
 
     groups = prepare([(0, 2, 1), (1, 3, 2)])
-    ink._compact_conv(conv, owners[0], x, pos, tags, bindings[0])
+    inkling_piecewise._compact_conv(conv, owners[0], x, pos, tags, bindings[0])
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = ink._compact_conv(conv, owners[0], x, pos, tags, bindings[0])
+        out = inkling_piecewise._compact_conv(conv, owners[0], x, pos, tags, bindings[0])
     for layout in ([(1, 4, 2), (2, 1, 3)], [(0, 2, 4), (0, 1, 1), (2, 4, 0)]):
         groups = prepare(layout)
         reference = [owner.kv_cache.clone() for owner in owners]
@@ -1077,11 +1078,8 @@ def test_compact_conv_replays_new_depths_and_preserves_unowned_cache():
 
 def test_repacking_detaches_borrowed_handoff_and_message_bank():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling_plugin import (
-        LoopInklingForConditionalGeneration,
-        _InklingBatchState,
-        _InklingState,
-    )
+    from vllm_rlt.models.inkling.adapter import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling.state import _InklingBatchState, _InklingState
 
     stack = torch.arange(8).reshape(4, 2, 1).float()
     handoff = torch.tensor([[[13.0], [17.0]]])
@@ -1104,14 +1102,14 @@ def test_ordinary_metadata_uses_capture_buffers_and_correct_padded_counts(monkey
     import numpy as np
     from vllm.config import CUDAGraphMode
 
-    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.models.inkling import metadata as inkling_metadata
     from vllm_rlt.worker.loop_state import LoopExecution, PreparedBatch, loop_execution
 
     mode = CUDAGraphMode.FULL if full else CUDAGraphMode.PIECEWISE
-    conv = object.__new__(ink.InklingSconvMetadataBuilder)
+    conv = object.__new__(inkling_metadata.InklingSconvMetadataBuilder)
     conv.seq_idx_buffer = torch.empty(6, dtype=torch.int32)
     conv.query_start_buffer = torch.empty_like(conv.seq_idx_buffer)
-    attn = object.__new__(ink.Inkling2AttentionMetadataBuilder)
+    attn = object.__new__(inkling_metadata.Inkling2AttentionMetadataBuilder)
     groups = [
         [SimpleNamespace(layer_names=("local", "alias"), metadata_builders=[attn])],
         [SimpleNamespace(layer_names=("conv",), metadata_builders=[conv])],
@@ -1137,11 +1135,11 @@ def test_ordinary_metadata_uses_capture_buffers_and_correct_padded_counts(monkey
     desc = SimpleNamespace(cg_mode=mode)
     step = LoopExecution(LoopOp.PRELUDE, (), {}, {})
     step.prepared_batch = PreparedBatch((), desc, batch, (tables, slots))
-    model_state = object.__new__(ink.LoopInklingModelState)
+    model_state = object.__new__(inkling_metadata.LoopInklingModelState)
     model_state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(world_size=1))
     model_state.mm_prefix_ranges = None
     maps = []
-    monkeypatch.setattr(ink, "sconv_seq_metadata", lambda *args: maps.append(args))
+    monkeypatch.setattr(inkling_metadata, "sconv_seq_metadata", lambda *args: maps.append(args))
     context = loop_execution.set(step)
     try:
         md = model_state.prepare_attn(batch, mode, tables, slots, groups, None)
@@ -1215,9 +1213,9 @@ def test_uniform_views_refresh_live_lengths_and_rebind_changed_tables():
     pytest.importorskip("vllm")
     import numpy as np
 
-    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.models.inkling import metadata as inkling_metadata
 
-    state = object.__new__(ink.LoopInklingModelState)
+    state = object.__new__(inkling_metadata.LoopInklingModelState)
     state._compact_layers = [[(0, ("a", "b"), False), (1, ("conv",), True)]]
     state._compact_arange = torch.arange(9, dtype=torch.int32)
     inputs = SimpleNamespace(max_num_reqs=8, seq_lens=torch.zeros(8, dtype=torch.int32))
@@ -1253,7 +1251,7 @@ def test_uniform_views_refresh_live_lengths_and_rebind_changed_tables():
 def test_compact_mix_matches_native_fused_reduction():
     from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 
-    from vllm_rlt.models.inkling_plugin import _CompactMix
+    from vllm_rlt.models.inkling.piecewise import _CompactMix
 
     tokens, hidden = 73, 2304
     generator = torch.Generator(device="cuda").manual_seed(512)

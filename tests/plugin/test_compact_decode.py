@@ -7,7 +7,7 @@ import torch
 @pytest.mark.parametrize("offsets,stride", [((0, 0, 0), 8), ((32, 0, 64), 8), ((8, 0, 16), 24)])
 def test_stacked_pages_alias_each_depth_without_allocating(offsets, stride):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling_compact_decode import depth_cache_view
+    from vllm_rlt.models.inkling.compact_kv import depth_cache_view
 
     raw = torch.arange(128)
     caches = [raw.as_strided((4, 1, 2, 4), (stride, 8, 4, 1), o) for o in offsets]
@@ -23,7 +23,7 @@ def test_extensible_commit_updates_captured_bounds_in_place():
     pytest.importorskip("vllm")
     import numpy as np
 
-    from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
+    from vllm_rlt.models.inkling.compact_kv import CompactDecodeKV
 
     cache = object.__new__(CompactDecodeKV)
     cache.capacity = np.array([[20, 16], [16, 20]])
@@ -39,7 +39,7 @@ def test_extensible_commit_updates_captured_bounds_in_place():
 
 @pytest.mark.gpu
 def test_page_routing_graph_replays_overlaid_groups_dirty_rows_and_padding():
-    from vllm_rlt.models.inkling_compact_decode import _route_decode_pages
+    from vllm_rlt.models.inkling.compact_kv import _route_decode_pages
 
     dev = torch.device("cuda")
 
@@ -109,7 +109,7 @@ def test_hopper_decode_keeps_subgroup_split_rounding(local, counts, tokens, mini
 
     from vllm.models.inkling2.nvidia.attention import Inkling2Attention, Inkling2AttentionMetadata
 
-    from vllm_rlt.models.inkling_sm90_decode import bind_cohort_attention, cohort_floor
+    from vllm_rlt.models.inkling.sm90_attention import bind_cohort_attention, cohort_floor
 
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Hopper relative attention")
@@ -182,8 +182,8 @@ def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries
     from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm
     from vllm.triton_utils import triton
 
-    from vllm_rlt.models.inkling_compact_blend import _compact_blend
-    from vllm_rlt.models.inkling_plugin import _CompactMix
+    from vllm_rlt.models.inkling.compact_blend import _compact_blend
+    from vllm_rlt.models.inkling.piecewise import _CompactMix
 
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Hopper compact decode")
@@ -236,11 +236,13 @@ def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries
 def test_full_compact_result_retires_its_incoming_ordinary_frame(monkeypatch):
     pytest.importorskip("vllm")
     from vllm_rlt.core.loop import LoopOp, LoopSpan
-    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.models.inkling import adapter as inkling_adapter
+    from vllm_rlt.models.inkling import compact_decode as inkling_compact_decode
+    from vllm_rlt.models.inkling import state as inkling_state
     from vllm_rlt.worker.loop_state import LoopExecution
 
     stack = torch.zeros(4, 2, 4, dtype=torch.bfloat16)
-    frame = ink._InklingState(stack, stack[0], stack[:1].float(), stack[1:2], 0, 0)
+    frame = inkling_state._InklingState(stack, stack[0], stack[:1].float(), stack[1:2], 0, 0)
     states = {}
     spans = tuple(LoopSpan(str(i), 0, 1, i + 1, last_core=True) for i in range(2))
     frame.store_rows(spans, states, copy=False, keep_frame=True)
@@ -253,9 +255,11 @@ def test_full_compact_result_retires_its_incoming_ordinary_frame(monkeypatch):
     step.ordered = spans
     step.compact_decode = SimpleNamespace(plans=torch.empty(1, 3))
     adapter = SimpleNamespace(model=SimpleNamespace(loop_core=range(1), block_size=1))
-    monkeypatch.setattr(ink, "async_tensor_h2d", lambda data, *, device: torch.as_tensor(data))
-    ink.execute_compact_core(adapter, step, torch.arange(2), None)
-    restored = ink.LoopInklingForConditionalGeneration._take_state(adapter, step)
+    monkeypatch.setattr(
+        inkling_compact_decode, "async_tensor_h2d", lambda data, *, device: torch.as_tensor(data)
+    )
+    inkling_compact_decode.execute_compact_core(adapter, step, torch.arange(2), None)
+    restored = inkling_adapter.LoopInklingForConditionalGeneration._take_state(adapter, step)
     assert restored.num_blocks == 1
     assert restored.bank is None
     assert restored.stack[:2].eq(11).all() and restored.inputs.eq(7).all()

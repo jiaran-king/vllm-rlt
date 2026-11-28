@@ -23,7 +23,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.models.inkling_sm90_decode import balanced_cohort_floor
+from vllm_rlt.models.inkling.sm90_attention import balanced_cohort_floor
 from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
 logger = init_logger("vllm.rlt.loop_graph")

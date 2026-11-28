@@ -10,7 +10,7 @@ from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
 from vllm.triton_utils import tl, triton
 
-from vllm_rlt.models.inkling_sm90_decode import bind_cohort_attention
+from vllm_rlt.models.inkling.sm90_attention import bind_cohort_attention
 
 
 def depth_cache_view(caches):

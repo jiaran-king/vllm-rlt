@@ -16,7 +16,7 @@ def hopper():
 def test_rank64_blend_preserves_both_controller_roundings(hopper, tokens):
     from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm, pair_rms_norm
 
-    from vllm_rlt.models.inkling_hopper_recurrent import hopper_blend
+    from vllm_rlt.models.inkling.hopper_recurrent import hopper_blend
 
     def tensor(shape, scale=1.0):
         return torch.randn(shape, device="cuda", generator=hopper) * scale
@@ -45,7 +45,7 @@ def test_batched_kv_and_dynamic_taps_read_each_stream_and_weight(hopper, tokens)
     from vllm.models.inkling2.nvidia.attention import Inkling2Attention
     from vllm.models.inkling2.nvidia.sconv import Inkling2ShortConv
 
-    from vllm_rlt.models.inkling_hopper_recurrent import project_streams
+    from vllm_rlt.models.inkling.hopper_recurrent import project_streams
 
     def tensor(*shape):
         return torch.randn(shape, device="cuda", generator=hopper, dtype=torch.bfloat16)
@@ -78,7 +78,7 @@ def test_indexed_humming_projections_are_bitwise_exact_across_row_tiles(hopper):
     from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
     from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
 
-    from vllm_rlt.models.inkling_hopper_tuning import tune_humming_experts
+    from vllm_rlt.models.inkling.hopper_tuning import tune_humming_experts
 
     if torch.cuda.get_device_properties(0).multi_processor_count != 78:
         pytest.skip("H20 indexed schedules")
@@ -134,7 +134,7 @@ def test_indexed_humming_projections_are_bitwise_exact_across_row_tiles(hopper):
 
 @pytest.mark.gpu
 def test_live_routes_are_bitwise_exact_without_recompiling_for_source_pitch(hopper):
-    from vllm_rlt.models.inkling_core_routes import CoreRoutes, _route_live_rows, route_live_rows
+    from vllm_rlt.models.inkling.core_routes import CoreRoutes, _route_live_rows, route_live_rows
 
     device = "cuda"
     hidden = 2304

@@ -22,7 +22,7 @@ from vllm.v1.worker.workspace import lock_workspace
 from vllm_rlt.config import LoopRuntimeConfig, effective_compact_mixed_core
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
-from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
+from vllm_rlt.models.inkling.compact_kv import CompactDecodeKV
 from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 from vllm_rlt.worker.loop_state import LoopExecution, PreparedBatch, loop_execution
 from vllm_rlt.worker.ordinary_inputs import OrdinaryInputBuilder, _prepare_rows
