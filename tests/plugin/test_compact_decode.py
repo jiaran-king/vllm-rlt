@@ -19,6 +19,48 @@ def test_stacked_pages_alias_each_depth_without_allocating(offsets, stride):
     assert depth_cache_view([caches[0], caches[0].clone()]) is None
 
 
+@pytest.mark.parametrize("change_k", [False, True])
+def test_compact_expert_tiles_share_weights_and_preserve_k_reduction(change_k):
+    import json
+
+    pytest.importorskip("vllm")
+
+    from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
+
+    from vllm_rlt.models.inkling_compact_decode import compact_mlp_64
+
+    base = {
+        "block_shape": [8, 256, 64],
+        "warp_shape": [8, 64, 64],
+        "mma_type": "wgmma",
+        "use_f16_accum": False,
+        "use_stream_k": False,
+    }
+    wide = {**base, "block_shape": [16, 256, 128 if change_k else 64], "warp_shape": [16, 64, 64]}
+    table = [(0, 512, base), (512, 1024, wide)]
+    backend = object.__new__(HummingExperts)
+    backend.tunings = {"w13": table, "w2": table}
+    backend.tuning_strs = {k: json.dumps(v) for k, v in backend.tunings.items()}
+    backend.tensors = {"w13": torch.ones(1)}
+    mlp = torch.nn.Module()
+    mlp.gate = torch.nn.Linear(1, 1)
+    mlp.experts = torch.nn.Module()
+    mlp.experts.ep_size, mlp.experts.topk, mlp.experts.humming = 1, 8, backend
+
+    view = compact_mlp_64(mlp)
+    if change_k:
+        assert view is mlp
+    else:
+        assert view.gate is mlp.gate
+        assert view.experts is not mlp.experts
+        assert view.experts.humming.tensors is backend.tensors
+        for name in ("w13", "w2"):
+            assert view.experts.humming._block_m(name, 512) == 16
+            assert json.loads(view.experts.humming.tuning_strs[name])[0][2] == wide
+            assert backend._block_m(name, 512) == 8
+        assert mlp.experts.humming is backend
+
+
 def test_extensible_commit_updates_captured_bounds_in_place():
     pytest.importorskip("vllm")
     import numpy as np

@@ -1,5 +1,6 @@
 """Address Inkling's per-pass KV and convolution pages in one decode graph."""
 
+import json
 from copy import copy
 from functools import reduce
 from math import gcd
@@ -152,6 +153,49 @@ def _route_decode_pages(
     tl.store(OutSlots + target, tl.where(valid_slot, shifted, -1))
 
 
+def compact_mlp_64(mlp):
+    """Use the stock 16-row Humming tile for a balanced 64-row compact CORE."""
+    from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
+
+    experts = getattr(mlp, "experts", None)
+    humming = getattr(experts, "humming", None)
+    if type(humming) is not HummingExperts or experts.ep_size != 1:
+        return mlp
+    rows = 64 * experts.topk
+    tuning = {}
+    for name, table in humming.tunings.items():
+        configs = [cfg for lo, hi, cfg in table if lo < rows <= hi or lo < 2 * rows <= hi]
+        if len(configs) != 2:
+            return mlp
+        original, wide = configs
+        if (
+            original.get("mma_type") != "wgmma"
+            or original["use_stream_k"]
+            or original["use_f16_accum"]
+        ):
+            return mlp
+        # Only the M tile may change. Preserve native N/K tiling, reduction
+        # order, accumulation and all other backend schedule settings.
+        same_schedule = wide.copy()
+        for key in ("block_shape", "warp_shape"):
+            shape = original[key]
+            if shape[0] != 8 or tuple(wide[key]) != (16, *shape[1:]):
+                return mlp
+            same_schedule[key] = shape
+        if same_schedule != original:
+            return mlp
+        tuning[name] = [(0, rows, wide)]
+
+    backend = copy(humming)
+    backend.tunings = tuning
+    backend.tuning_strs = {name: json.dumps(plan) for name, plan in tuning.items()}
+    expert_view = copy(experts)
+    expert_view.humming = backend
+    view = copy(mlp)
+    view._modules = {**mlp._modules, "experts": expert_view}
+    return view
+
+
 class CompactDecodeKV:
     @classmethod
     def from_runner(cls, runner):
@@ -201,6 +245,8 @@ class CompactDecodeKV:
 
     def __init__(self, runner, attention, bindings, routes):
         self.attention = attention
+        model = runner.get_model().model
+        self.mlp_64 = {i: compact_mlp_64(model.layers[i].mlp) for i in model.loop_core}
         self.bindings = bindings
         self.tables = runner.block_tables
         self.lengths = runner.input_buffers.seq_lens

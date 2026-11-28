@@ -937,7 +937,8 @@ def _compact_layers(
                 normalize=True,
                 shallow_prefix=shallow_prefix,
             )
-        mlp_out = layer.mlp(mlp_inputs[0])
+        mlp = kv.mlp_64[i] if shallow_prefix and positions.numel() == 64 else layer.mlp
+        mlp_out = mlp(mlp_inputs[0])
         following = i + 1
         query = model.attn_res.attn_queries[following - 1]
         norm = model.layers[following].attn_norm
