@@ -38,14 +38,29 @@ def test_page_routing_graph_replays_overlaid_groups_dirty_rows_and_padding():
     )
     tags = tensor([0, 2, -2, 2], torch.int32)
     lengths = tensor([9, 8, 1, 0], torch.int32)
-    tables = torch.empty((2, 4, 3), dtype=torch.int32, device=dev)
+    tables = torch.zeros((2, 4, 3), dtype=torch.int32, device=dev)
     shifted = torch.empty((2, 4), dtype=torch.int64, device=dev)
 
     cohorts = torch.empty_like(tags)
+    previous = torch.zeros((2, 4), device=dev, dtype=torch.int32)
 
     def route():
-        _route_decode_pages[(2, 4, 1)](
-            tags, lengths, plans, ptrs, strides, slots, tables, shifted, cohorts, 2, 4, 3, 4, 4
+        _route_decode_pages[(2, 4)](
+            tags,
+            lengths,
+            plans,
+            ptrs,
+            strides,
+            slots,
+            tables,
+            shifted,
+            cohorts,
+            previous,
+            2,
+            4,
+            3,
+            4,
+            4,
         )
 
     route()

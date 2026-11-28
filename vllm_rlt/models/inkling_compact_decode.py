@@ -53,6 +53,7 @@ def _route_decode_pages(
     OutTables,
     OutSlots,
     Cohorts,
+    Previous,
     depths: tl.constexpr,
     slot_stride: tl.constexpr,
     width: tl.constexpr,
@@ -73,21 +74,26 @@ def _route_decode_pages(
     columns = tl.load(desc + 5)
     src = tl.load(Tables + gid).to(tl.pointer_type(tl.int32))
     stride = tl.load(Strides + gid)
-    col = tl.program_id(2) * tile + tl.arange(0, tile)
-    page = tl.load(
-        src + row * stride + col, live & (col < columns) & (col * block_size < length), other=0
-    )
-    valid = (page > 0) & (page < count)
-    dst = OutTables + (route * row_capacity + row) * width
-    tl.store(dst + col, tl.where(valid, base + scale * page, 0), col < width)
-    if tl.program_id(2) == 0:
-        if route == 0:
-            tl.store(Cohorts + row, tl.where(live, (tag >> 1) // depths, 0))
-        slot = tl.load(Slots + gid * slot_stride + row)
-        slot_page = slot // block_size
-        valid_slot = live & (slot >= block_size) & (slot_page < count)
-        shifted = (base + scale * slot_page) * block_size + slot % block_size
-        tl.store(OutSlots + route * row_capacity + row, tl.where(valid_slot, shifted, -1))
+    target = route * row_capacity + row
+    used = tl.where(live, tl.minimum(tl.cdiv(length, block_size), columns), 0)
+    # Clear an earlier, longer request's suffix without walking the entire
+    # max-model-length table for a short decode. One CTA owns each output row.
+    previous = tl.load(Previous + target)
+    for start in range(0, tl.maximum(used, previous), tile):
+        col = start + tl.arange(0, tile)
+        page = tl.load(src + row * stride + col, col < used, other=0)
+        valid = (page > 0) & (page < count)
+        tl.store(
+            OutTables + target * width + col, tl.where(valid, base + scale * page, 0), col < width
+        )
+    tl.store(Previous + target, used)
+    if route == 0:
+        tl.store(Cohorts + row, tl.where(live, (tag >> 1) // depths, 0))
+    slot = tl.load(Slots + gid * slot_stride + row)
+    slot_page = slot // block_size
+    valid_slot = live & (slot >= block_size) & (slot_page < count)
+    shifted = (base + scale * slot_page) * block_size + slot % block_size
+    tl.store(OutSlots + target, tl.where(valid_slot, shifted, -1))
 
 
 class CompactDecodeKV:
@@ -149,18 +155,20 @@ class CompactDecodeKV:
             self.set_committed_blocks(runner.extensible_kv_cache.num_committed_blocks)
         self.width = max(record[-1] for route in routes for record in route)
         capacity = min(64, runner.max_num_reqs)
-        self.tables_out = torch.empty(
+        self.tables_out = torch.zeros(
             (len(routes), capacity, self.width), dtype=torch.int32, device=runner.device
         )
         self.slots_out = torch.empty(
             (len(routes), capacity), dtype=torch.int64, device=runner.device
         )
+        self.previous = torch.zeros(self.slots_out.shape, device=runner.device, dtype=torch.int32)
         self.cohorts = torch.empty(capacity, dtype=torch.int32, device=runner.device)
         for i, view in self.attention.items():
             bind_cohort_attention(view, runner.get_model().model.layers[i].attn, self.cohorts)
         self.rows = torch.arange(capacity + 1, dtype=torch.int32, device=runner.device)
         self.by_size = {}
 
+    @torch.inference_mode()
     def set_committed_blocks(self, count):
         # Extensible KV reserves the final addresses before graph capture and
         # maps their physical backing after warmup. Update the captured limits.
@@ -203,7 +211,7 @@ class CompactDecodeKV:
 
     def route(self, tags):
         tile = min(256, triton.next_power_of_2(self.width))
-        _route_decode_pages[(self.plans.size(0), tags.numel(), triton.cdiv(self.width, tile))](
+        _route_decode_pages[(self.plans.size(0), tags.numel())](
             tags,
             self.lengths,
             self.plans,
@@ -213,6 +221,7 @@ class CompactDecodeKV:
             self.tables_out,
             self.slots_out,
             self.cohorts,
+            self.previous,
             self.plans.size(1),
             self.tables.slot_mappings.stride(0),
             self.width,
