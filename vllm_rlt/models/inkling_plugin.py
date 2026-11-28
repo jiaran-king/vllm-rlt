@@ -1,34 +1,49 @@
 """Resume Inkling's upstream layer loop at Prelude, CORE, and Coda boundaries."""
 
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import lru_cache
 from itertools import groupby
 from operator import attrgetter
 from types import MethodType
 
 import numpy as np
 import torch
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.models.inkling.nvidia.sconv_swa_attn import (
     InklingSconvMetadata,
     InklingSconvMetadataBuilder,
+    sconv_seq_metadata,
 )
-from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
+from vllm.models.inkling2.nvidia.attention import (
+    Inkling2AttentionMetadata,
+    Inkling2AttentionMetadataBuilder,
+)
 from vllm.models.inkling2.nvidia.loop import Inkling2LoopForConditionalGeneration
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
+from vllm.models.inkling2.nvidia.ops.linear import linear
+from vllm.models.inkling2.nvidia.ops.sconv import _conv
 from vllm.models.inkling2.nvidia.sconv import conv_metadata
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-from vllm.v1.worker.gpu.ubatch_utils import UBatchSlice, _slice_input_batch
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.inkling_core_routes import prepare_routes, route_live_rows
-from vllm_rlt.models.inkling_mixed_core import execute_compact_core, execute_mixed_core
+from vllm_rlt.models.inkling_mixed_core import (
+    _attention_metadata,
+    execute_mixed_core,
+)
+from vllm_rlt.models.inkling_mixed_core import (
+    execute_compact_core as _eager_compact_core,
+)
 from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
 _coda_tail_padding = ContextVar("rlt_coda_tail_padding", default=None)
@@ -102,7 +117,91 @@ def _bind_uniform_decode_plan(layer):
         layer._plan_decode = MethodType(plan, layer)
 
 
+def _relative_geometry(offsets, seq_lens, query_lens_cpu, seq_lens_cpu, max_query, num_tokens):
+    requests = len(query_lens_cpu)
+    if max_query <= 1:
+        decodes, decode_tokens = requests, num_tokens
+    else:
+        # MRv2 orders one-token queries before prefills within an Inkling group.
+        prefill = np.flatnonzero(query_lens_cpu > 1)
+        decodes = int(prefill[0]) if len(prefill) else requests
+        decode_tokens = decodes if len(prefill) else num_tokens
+    return dict(
+        num_actual_tokens=num_tokens,
+        max_query_len=max_query,
+        query_start_loc=offsets,
+        max_seq_len=int(seq_lens_cpu.max()),
+        seq_lens=seq_lens,
+        query_lens_cpu=query_lens_cpu,
+        seq_lens_cpu=seq_lens_cpu,
+        num_decode_reqs=decodes,
+        num_prefill_reqs=requests - decodes,
+        num_decode_tokens=decode_tokens,
+        num_prefill_tokens=num_tokens - decode_tokens,
+    )
+
+
+def _bind_inkling_metadata(bindings, tables, slots, seq_idx, query_start, geometry):
+    metadata = {}
+    for index, names, is_conv in bindings:
+        if is_conv:
+            value = InklingSconvMetadata(tables[index], slots[index], seq_idx, query_start)
+        else:
+            value = Inkling2AttentionMetadata(
+                block_table=tables[index], slot_mapping=slots[index], **geometry
+            )
+        metadata.update(dict.fromkeys(names, value))
+    return metadata
+
+
 class LoopInklingModelState(DefaultModelState):
+    def bind_uniform_buffers(self, batch, inputs, tables):
+        # OrdinaryInputBuilder and MRv2's gather write these same device buffers
+        # on each submit. Retire cached views when the backing tables change.
+        self._uniform_batch = batch
+        owners = (inputs, tables.input_block_table_ptrs, tables.slot_mappings)
+        previous = getattr(self, "_uniform_owners", ())
+        if len(previous) != len(owners) or any(a is not b for a, b in zip(owners, previous)):
+            self._uniform_owners = owners
+            self._uniform_tables = tuple(tables.input_block_tables)
+            self._decode_views = lru_cache(maxsize=4 * inputs.max_num_reqs)(self._make_decode_views)
+
+    def _make_decode_views(self, depth, start, requests, real, width, num_tokens):
+        inputs, _, mappings = self._uniform_owners
+        req = slice(start, start + requests)
+        token = slice(start, start + width)
+        if depth is None:
+            bindings = self._ordinary_bindings
+            offsets = inputs.query_start_loc[: requests + 1]
+            seq_idx = self._ordinary_conv.seq_idx_buffer[:width]
+            query_start = self._ordinary_conv.query_start_buffer[:width]
+        else:
+            bindings = self._compact_layers[depth]
+            offsets = self._compact_arange[: requests + 1]
+            seq_idx = query_start = self._compact_arange[:width]
+        query_lens = np.ones(requests, dtype=np.int32)
+        query_lens[real:] = 0
+        cpu_lens = np.zeros(requests, dtype=np.int32)
+        geometry = _relative_geometry(
+            offsets, inputs.seq_lens[req], query_lens, cpu_lens, 1, num_tokens
+        )
+        tables = {index: self._uniform_tables[index][req] for index, _, _ in bindings}
+        slots = {index: mappings[index, token] for index, _, _ in bindings}
+        metadata = _bind_inkling_metadata(bindings, tables, slots, seq_idx, query_start, geometry)
+        relative = {id(v): v for v in metadata.values() if isinstance(v, Inkling2AttentionMetadata)}
+        return metadata, cpu_lens, tuple(relative.values())
+
+    def _uniform_metadata(self, depth, start, requests, real, width, num_tokens, upper):
+        metadata, lengths, relative = self._decode_views(
+            depth, start, requests, real, width, num_tokens
+        )
+        np.copyto(lengths, upper[start : start + requests])
+        maximum = int(lengths.max())
+        for value in relative:
+            value.max_seq_len = maximum
+        # FULL staging uses dictionary identity to recognize an unchanged batch.
+        return metadata.copy() if depth is None else metadata
+
     def prepare_inputs(self, input_batch, req_states):
         model_inputs = super().prepare_inputs(input_batch, req_states)
         step = loop_execution.get()
@@ -153,9 +252,89 @@ class LoopInklingModelState(DefaultModelState):
                 for group in groups_with_metadata_builders(groups):
                     _configure_metadata_builders(group)
             self._bound_attn_groups = attn_groups
+            if hasattr(self, "_decode_views"):
+                self._decode_views.cache_clear()
+            self._ordinary_bindings = []
+            self._ordinary_conv = None
+            self._uniform_sconv_shape = None
+            for index, groups in enumerate(attn_groups):
+                for group in groups_with_metadata_builders(groups):
+                    builder = group.metadata_builders[0]
+                    is_conv = type(builder) is InklingSconvMetadataBuilder
+                    if is_conv and self._ordinary_conv is None:
+                        self._ordinary_conv = builder
+                    if not is_conv and type(builder) is not Inkling2AttentionMetadataBuilder:
+                        self._ordinary_bindings = None
+                        break
+                    self._ordinary_bindings.append((index, group.layer_names, is_conv))
+                if self._ordinary_bindings is None:
+                    break
+
+        if (
+            eligible
+            and self._ordinary_bindings
+            and self._ordinary_conv is not None
+            and self.vllm_config.parallel_config.world_size == 1
+            and self.mm_prefix_ranges is None
+            and input_batch.fast_prefill is None
+        ):
+            # Use the same persistent SConv buffers as capture. Only the KV views
+            # differ across layers; relative attention shares one host/device plan.
+            full = cudagraph_mode is CUDAGraphMode.FULL
+            n = input_batch.num_reqs_after_padding if full else input_batch.num_reqs
+            ntok = input_batch.num_tokens_after_padding if full else input_batch.num_tokens
+            padded = slot_mappings.size(1)
+            uniform = step.uniform_decode and getattr(self, "_uniform_batch", None) is input_batch
+            if uniform:
+                shape = (n, input_batch.num_tokens, padded)
+                if shape != self._uniform_sconv_shape:
+                    sconv_seq_metadata(
+                        input_batch.query_start_loc,
+                        n,
+                        input_batch.num_tokens,
+                        self._ordinary_conv.seq_idx_buffer,
+                        self._ordinary_conv.query_start_buffer,
+                        padded,
+                    )
+                self._uniform_sconv_shape = shape
+                prepared.metadata = self._uniform_metadata(
+                    None,
+                    0,
+                    n,
+                    input_batch.num_reqs,
+                    padded,
+                    ntok,
+                    input_batch.seq_lens_cpu_upper_bound.numpy(),
+                )
+                return prepared.metadata
+            offsets = input_batch.query_start_loc[: n + 1]
+            query_lens = (
+                np.diff(input_batch.query_start_loc_np[: n + 1])
+                if n > input_batch.num_reqs
+                else input_batch.num_scheduled_tokens
+            )
+            max_query = input_batch.max_query_len or int(query_lens.max())
+            idx = self._ordinary_conv.seq_idx_buffer[:padded]
+            start = self._ordinary_conv.query_start_buffer[:padded]
+            sconv_seq_metadata(offsets, n, input_batch.num_tokens, idx, start, padded)
+            self._uniform_sconv_shape = None
+            geometry = _relative_geometry(
+                offsets,
+                input_batch.seq_lens[:n],
+                query_lens,
+                input_batch.seq_lens_cpu_upper_bound.numpy()[:n],
+                max_query,
+                ntok,
+            )
+            metadata = _bind_inkling_metadata(
+                self._ordinary_bindings, block_tables, slot_mappings.unbind(), idx, start, geometry
+            )
+            prepared.metadata = metadata
+            return metadata
 
         # MRv2 already shares query geometry across KV groups. Compute the
         # short-conv row map once, keeping each group's own KV slots and table.
+        self._uniform_sconv_shape = None
         sequence_cache = _sconv_sequence_metadata.set({} if ubatch_idx == 0 else None)
         try:
             metadata = super().prepare_attn(
@@ -178,71 +357,96 @@ class LoopInklingModelState(DefaultModelState):
     def _prepare_compact_core(
         self, step, input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config
     ):
-        # MRv2's metadata builders can own persistent scratch tensors. Each
-        # sub-batch needs its own slot because the layer loop interleaves them.
-        groups_by_depth = getattr(self, "_compact_core_attn_groups", None)
-        if groups_by_depth is None:
-            layout = LoopLayout.from_model_config(self.model_config)
+        # A compact group only splits at whole requests. Sequence lengths and
+        # physical cache tables are views of the original MRv2 batch.
+        if not hasattr(self, "_compact_layers"):
             model = self.model.model
-            groups_by_depth = []
-            for depth in range(layout.num_loops):
-                layer_names = set()
-                for index in model.loop_core:
-                    layer = model.layers[index]
-                    layer_names.add(layer.attn._pass_cache(depth)[0])
-                    layer_names.add(layer.conv_states[depth].prefix)
-                groups = []
-                for kv_group, original in zip(
-                    kv_cache_config.kv_cache_groups, attn_groups, strict=True
-                ):
-                    copies = []
-                    for group in original:
-                        names = [name for name in group.layer_names if name in layer_names]
-                        if not names or not group.metadata_builders:
-                            continue
-                        copied = replace(group, layer_names=names)
-                        copied.create_metadata_builders(
-                            self.vllm_config,
-                            self.device,
-                            kernel_block_size=group.kernel_block_size,
-                            num_metadata_builders=2,
-                            kv_cache_group=kv_group,
-                        )
-                        _configure_metadata_builders(copied)
-                        copies.append(copied)
-                    groups.append(copies)
-                groups_by_depth.append(groups)
-            self._compact_core_attn_groups = groups_by_depth
+            self._compact_layers = []
+            for depth in range(LoopLayout.from_model_config(self.model_config).num_loops):
+                names = {
+                    name
+                    for i in model.loop_core
+                    for name in (
+                        model.layers[i].attn._pass_cache(depth)[0],
+                        model.layers[i].conv_states[depth].prefix,
+                    )
+                }
+                bindings = []
+                for index, groups in enumerate(attn_groups):
+                    for group in groups_with_metadata_builders(groups):
+                        layers = tuple(name for name in group.layer_names if name in names)
+                        if layers:
+                            bindings.append(
+                                (
+                                    index,
+                                    layers,
+                                    isinstance(
+                                        group.get_metadata_builder(), InklingSconvMetadataBuilder
+                                    ),
+                                )
+                            )
+                self._compact_layers.append(bindings)
+            limit = self.vllm_config.scheduler_config.max_num_batched_tokens
+            self._compact_arange = torch.arange(limit + 1, dtype=torch.int32, device=self.device)
+            self._compact_seq_idx = torch.empty_like(self._compact_arange)
+            self._compact_query_start = torch.empty_like(self._compact_arange)
+            self._compact_offsets = torch.empty(
+                2 * self.vllm_config.scheduler_config.max_num_seqs + 1,
+                device=self.device,
+                dtype=torch.int32,
+            )
 
-        req_start = token_start = 0
-        metadata = []
-        for (depth, terminal), spans in groupby(step.ordered, attrgetter("depth", "last_core")):
-            spans = tuple(spans)
-            req_end = req_start + len(spans)
-            token_end = token_start + sum(span.token_count for span in spans)
+        req_start = 0
+        group_metadata = []
+        offsets = input_batch.query_start_loc_np
+        seq_lens_cpu = input_batch.seq_lens_cpu_upper_bound.numpy()
+        for group_index, ((depth, _), spans) in enumerate(
+            groupby(step.ordered, attrgetter("depth", "last_core"))
+        ):
+            req_end = req_start + sum(1 for _ in spans)
             requests = slice(req_start, req_end)
-            tokens = slice(token_start, token_end)
-            batch = _slice_input_batch(
-                input_batch,
-                UBatchSlice(requests, tokens),
-                input_batch.query_start_loc.new_empty(len(spans) + 1),
-                input_batch.seq_lens.new_empty(len(spans)),
-            )
-            batch.max_query_len = max(span.token_count for span in spans)
-            metadata.append(
-                super().prepare_attn(
-                    batch,
-                    CUDAGraphMode.NONE,
-                    tuple(table[requests] for table in block_tables),
-                    slot_mappings[:, tokens],
-                    groups_by_depth[depth],
-                    kv_cache_config,
-                    ubatch_idx=int(terminal),
+            start, end = int(offsets[req_start]), int(offsets[req_end])
+            tokens = slice(start, end)
+            nreq, ntok = req_end - req_start, end - start
+            if step.uniform_decode and getattr(self, "_uniform_batch", None) is input_batch:
+                group_metadata.append(
+                    self._uniform_metadata(depth, req_start, nreq, nreq, ntok, ntok, seq_lens_cpu)
                 )
+                req_start = req_end
+                continue
+            query_lens = input_batch.num_scheduled_tokens[requests]
+            if nreq == ntok:
+                query_offsets = self._compact_arange[: nreq + 1]
+                seq_idx = query_start = self._compact_arange[:ntok]
+                max_query = 1
+            else:
+                query_offsets = self._compact_offsets[
+                    req_start + group_index : req_end + group_index + 1
+                ]
+                torch.sub(
+                    input_batch.query_start_loc[req_start : req_end + 1], start, out=query_offsets
+                )
+                seq_idx = self._compact_seq_idx[tokens]
+                query_start = self._compact_query_start[tokens]
+                sconv_seq_metadata(query_offsets, nreq, ntok, seq_idx, query_start, ntok)
+                max_query = int(query_lens.max())
+            geometry = _relative_geometry(
+                query_offsets,
+                input_batch.seq_lens[requests],
+                query_lens,
+                seq_lens_cpu[requests],
+                max_query,
+                ntok,
             )
-            req_start, token_start = req_end, token_end
-        step.core_group_metadata = tuple(metadata)
-        # Only the per-group metadata is consumed by this CORE execution.
+            # Select only groups used at this depth; the other KV groups need no views.
+            selected = self._compact_layers[depth]
+            tables = {index: block_tables[index][requests] for index, _, _ in selected}
+            slots = {index: slot_mappings[index, tokens] for index, _, _ in selected}
+            group_metadata.append(
+                _bind_inkling_metadata(selected, tables, slots, seq_idx, query_start, geometry)
+            )
+            req_start = req_end
+        step.core_group_metadata = tuple(group_metadata)
         return {}
 
 
@@ -432,11 +636,355 @@ class _InklingBatchState:
                 live = self.state.num_blocks + 1
                 stack[:live].copy_(self.state.stack[:live])
                 self.state.stack = stack
+                self.state.inputs = self.state.inputs.clone()
+                if self.state.bank is not None:
+                    self.state.bank = self.state.bank.clone()
                 self.state.uses_graph_stack = False
             self.state.store_rows(self.spans, self.store, copy=not self.move_rows)
         else:
             assert self.indices is not None
             self.pool.store(self.state, self.spans, self.store, self.slots, self.indices)
+
+
+# The replay closures must look up this invocation's slices and KV metadata.
+# Passing either through the break decorator would retain the capture batch.
+_compact_groups = ContextVar("rlt_compact_groups")
+
+
+@eager_break_during_capture
+def _compact_attention(attn, positions, q, r, gate, sinks, k, v, kd, vd, tau, out):
+    for depth, rows, metadata in _compact_groups.get():
+        with _attention_metadata(metadata):
+            attn._attention(
+                positions[rows],
+                q[rows],
+                r[rows],
+                gate[rows],
+                sinks[rows],
+                k[rows],
+                v[rows],
+                None if kd is None else kd[rows],
+                None if vd is None else vd[rows],
+                None if tau is None else tau[rows],
+                out[rows],
+                depth,
+            )
+
+
+@triton.jit
+def _compact_conv_kernel(
+    X,
+    Positions,
+    Weight,
+    Out,
+    RowGroup,
+    Bindings,
+    channels: tl.constexpr,
+    width: tl.constexpr,
+    offset: tl.constexpr,
+    stream_width: tl.constexpr,
+    stride_w0: tl.constexpr,
+    stride_w1: tl.constexpr,
+    tile: tl.constexpr,
+):
+    # One token per tile can select its own cache without branching on the
+    # depth combination. _conv implements the native cache read/write order.
+    row = tl.program_id(0)
+    group = tl.load(RowGroup + row) >> 1
+    col = tl.program_id(1) * tile + tl.arange(0, tile)
+    out = Out + row * channels + col
+    if group < 0:
+        tl.store(out, 0, col < channels)
+        return
+    binding = Bindings + group * 12
+    start = tl.load(binding).to(tl.int32)
+    cache = tl.load(binding + 1).to(tl.pointer_type(tl.bfloat16))
+    block_stride = tl.load(binding + 2)
+    head_stride = tl.load(binding + 3)
+    token_stride = tl.load(binding + 4)
+    block_size = tl.load(binding + 5).to(tl.int32)
+    table = tl.load(binding + 6).to(tl.pointer_type(tl.int32))
+    table_stride = tl.load(binding + 7)
+    columns = tl.load(binding + 11).to(tl.int32)
+    slots = tl.load(binding + 8).to(tl.pointer_type(tl.int64))
+    seq_idx = tl.load(binding + 9).to(tl.pointer_type(tl.int32))
+    query_start = tl.load(binding + 10).to(tl.pointer_type(tl.int32))
+    local_row = row - start + tl.arange(0, 1)
+    value = _conv(
+        X + start * channels,
+        channels,
+        cache,
+        (col // stream_width) * head_stride + offset + col % stream_width,
+        block_stride,
+        token_stride,
+        block_size,
+        Weight,
+        stride_w0,
+        stride_w1,
+        Positions + start,
+        seq_idx,
+        slots,
+        table,
+        table_stride,
+        columns,
+        query_start,
+        (width + 1) ** -0.5,
+        local_row,
+        col,
+        local_row >= 0,
+        col < channels,
+        width,
+    )
+    tl.store(out, tl.reshape(value, (tile,)), col < channels)
+
+
+def _compact_conv_bindings(model, groups, device):
+    # Keep the actual cache and metadata pointers for
+    # this forward; an extensible KV allocation can change between captures.
+    variants = 2 * len(model.layers[model.loop_core.start].conv_states)
+    bindings = np.zeros((len(model.loop_core), variants, 12), dtype=np.int64)
+    for g, (depth, rows, metadata) in enumerate(groups):
+        for j, i in enumerate(model.loop_core):
+            owner = model.layers[i].conv_states[depth]
+            cache = owner.kv_cache
+            md = metadata[owner.prefix]
+            bindings[j, g] = (
+                rows.start,
+                cache.data_ptr(),
+                *cache.stride()[:3],
+                cache.shape[2],
+                md.block_table.data_ptr(),
+                md.block_table.stride(0),
+                md.slot_mapping.data_ptr(),
+                md.seq_idx.data_ptr(),
+                md.query_start.data_ptr(),
+                md.block_table.shape[1],
+            )
+    return async_tensor_h2d(bindings, device=device)
+
+
+def _compact_conv(conv, owner, x, positions, rows, bindings):
+    weight = conv.conv_weight
+    offset, stream_width = owner.stream_ranges[conv.stream]
+    tokens, channels = x.shape
+    out = torch.empty_like(x)
+    tile = min(512, triton.next_power_of_2(channels))
+    _compact_conv_kernel[(tokens, cdiv(channels, tile))](
+        x,
+        positions,
+        weight,
+        out,
+        rows,
+        bindings,
+        channels,
+        weight.shape[1],
+        offset,
+        stream_width,
+        *weight.stride(),
+        tile,
+    )
+    return out
+
+
+class _CompactMix:
+    """Apply the same AttnRes reduction as this device's native conv_mix."""
+
+    def __init__(self, x, positions):
+        self.positions = positions
+        self.native = not current_platform.is_device_capability_family(120)
+        if self.native:
+            # With invalid slots the native convolution returns its input times
+            # conv_scale. A unit scale keeps the already convolved bf16 row and
+            # preserves native reduction order at the expert routing boundary.
+            self.slots = torch.full_like(positions, -1)
+            self.zeros = torch.zeros_like(positions, dtype=torch.int32)
+            hidden = x.shape[-1]
+            self.cache = x.new_zeros((1, 1, 1, hidden))
+            self.weight = x.new_zeros((hidden, 4))
+            self.scratch = torch.empty_like(x)
+
+    def __call__(self, x, stack, last, query, norm):
+        if not self.native:
+            return attn_res(
+                stack,
+                x if last is None else last,
+                None if last is None else x,
+                query,
+                None if norm is None else norm.weight,
+                0.0 if norm is None else norm.eps,
+                True,
+            )
+        output = x.new_empty(
+            (query.size(0), *x.shape), dtype=torch.float32 if norm is None else x.dtype
+        )
+        torch.ops._C.inkling2_conv_mix(
+            x,
+            self.cache,
+            self.weight,
+            self.positions,
+            self.zeros,
+            self.slots,
+            self.zeros[:1].view(1, 1),
+            self.zeros,
+            0,
+            x.size(1),
+            1.0,
+            None,
+            None,
+            self.scratch,
+            stack,
+            last,
+            query,
+            None if norm is None else norm.weight,
+            1e-6,
+            0.0 if norm is None else norm.eps,
+            output,
+        )
+        return output
+
+
+def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bindings):
+    """Run shared weights over the bucket. Attention resolves the live slices."""
+    mask = rows.bitwise_and(1).bool().view(1, -1, 1)
+    mix = _CompactMix(stack[blocks], positions)
+    for i in model.loop_core:
+        layer = model.layers[i]
+        partial = stack[blocks]
+        messages = attn_res(
+            bank[:1],
+            bank[1],
+            None,
+            model.message_queries[i - model.loop_core.start],
+            None,
+            0.0,
+            True,
+        )
+        norm = layer.attn_norm
+        weights = norm.weight.expand(3, -1) if layer.is_local else norm.weight
+        dests = inputs.expand(3, -1, -1)
+        blended = layer.blend(slice(0, 3), dests, messages[:3], weights, norm.eps)
+        xq, xk, xv = torch.where(mask, blended, dests.to(blended.dtype)).unbind()
+        attn = layer.attn
+        q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
+        output = torch.zeros_like(gate, dtype=q.dtype)
+        _compact_attention(
+            attn,
+            positions,
+            q,
+            r,
+            gate,
+            sinks,
+            k,
+            v,
+            attn.k_sconv.dynamic_taps(xk),
+            attn.v_sconv.dynamic_taps(xv),
+            None if layer.is_local else tau,
+            output,
+        )
+        projected = linear(output, attn.wo_ud.weight)
+        owner = layer.conv_states[0]
+        binding = bindings[i - model.loop_core.start]
+        attn_out = _compact_conv(layer.attn_sconv, owner, projected, positions, rows, binding)
+        first = i % model.block_size == 0
+        blocks += first
+        last = None if first else partial
+        query = model.attn_res.mlp_queries[i]
+        norm = layer.mlp_norm
+        mixed = mix(attn_out, stack[:blocks], last, query, None)
+        normalized = mix(attn_out, stack[:blocks], last, query, norm)
+        blended = layer.blend(slice(3, 4), mixed, messages[3:], norm.weight, norm.eps)
+        mlp_out = layer.mlp(torch.where(mask, blended, normalized)[0])
+        conv_out = _compact_conv(layer.mlp_sconv, owner, mlp_out, positions, rows, binding)
+        # The native fused conv rounds y to bf16 before accumulating the
+        # residual and addend in fp32. The previous partial may alias the output.
+        residual = attn_out.float() if first else partial.float() + attn_out.float()
+        stack[blocks].copy_(residual + conv_out.float())
+        following = i + 1
+        query = model.attn_res.attn_queries[following - 1]
+        norm = model.layers[following].attn_norm
+        normalized = mix(stack[blocks], stack[:blocks], None, query, norm)
+        if following == model.loop_core.stop:
+            # All continuing rows rebuild their inputs from the prelude.
+            return normalized
+        raw = mix(stack[blocks], stack[:blocks], None, query, None)
+        inputs = torch.where(mask, raw, normalized)
+    raise AssertionError("empty Inkling core")
+
+
+def execute_compact_core(adapter, step, positions, tau):
+    graphs = step.graphs
+    if graphs is None or not graphs.can_run_compact(positions.numel()):
+        return _eager_compact_core(adapter, step, positions, tau)
+
+    groups, states = [], []
+    offset = 0
+    for ((depth, terminal), spans), metadata in zip(
+        groupby(step.ordered, attrgetter("depth", "last_core")),
+        step.core_group_metadata,
+        strict=True,
+    ):
+        spans = tuple(spans)
+        state = _InklingState.concatenate(
+            [step.state[span.request_id].pop(span.token_start) for span in spans]
+        )
+        rows = slice(offset, offset + state.prelude.shape[0])
+        groups.append((depth, rows, metadata))
+        states.append((state, rows, spans, terminal))
+        offset = rows.stop
+
+    model = adapter.model
+    tokens = positions.numel()
+    first = states[0][0]
+    blocks = first.num_blocks
+    completed = blocks + sum(i % model.block_size == 0 for i in model.loop_core)
+    stack = first.stack.new_zeros((first.stack.size(0), tokens, first.stack.size(2)))
+    inputs = first.inputs.new_zeros(
+        (first.inputs.size(0), tokens, first.inputs.size(2)), dtype=torch.float32
+    )
+    bank = stack.new_zeros((completed - blocks, tokens, stack.size(2)))
+    row_groups = np.full(tokens, -2, dtype=np.int32)
+    for index, (state, rows, _, _) in enumerate(states):
+        row_groups[rows] = 2 * index + (state.bank is not None)
+        stack[: blocks + 1, rows].copy_(state.stack[: blocks + 1])
+        inputs[:, rows].copy_(state.inputs)
+        if state.bank is not None:
+            bank[:, rows].copy_(state.bank)
+
+    tags = async_tensor_h2d(row_groups, device=stack.device)
+    bindings = _compact_conv_bindings(model, groups, stack.device)
+
+    def compute(stack, inputs, bank, positions, tau, tags, bindings):
+        return _compact_layers(model, blocks, stack, inputs, bank, positions, tau, tags, bindings)
+
+    handle = _compact_groups.set(groups)
+    try:
+        output = graphs.run(
+            ("compact_core", blocks),
+            step,
+            compute,
+            stack,
+            inputs,
+            bank,
+            positions,
+            tau,
+            tags,
+            bindings,
+            stack_input_blocks=blocks + 1,
+            stack_output_blocks=completed + 1,
+        )
+    finally:
+        _compact_groups.reset(handle)
+    for state, rows, spans, terminal in states:
+        state.stack = stack[:, rows]
+        state.num_blocks = completed
+        if terminal:
+            # The graph output is borrowed until the next replay of this bucket.
+            state.inputs = output[:, rows].clone()
+            state.bank = None
+        else:
+            adapter._continue_core(state)
+        state.store_rows(spans, step.state, copy=False)
+    return stack[completed]
 
 
 class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
@@ -562,6 +1110,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 routes = (
                     self._prepare_core_routes(step, positions.device) if step.merged_core else None
                 )
+            # Continuing rows discard the last mix and restart from the prelude.
+            # The coda handoff is therefore valid for every terminal policy.
             blocks, inputs = self._execute_layers(
                 step,
                 core,
@@ -570,8 +1120,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 state.num_blocks,
                 state.inputs,
                 state.bank,
-                core.stop if final or proposal or step.merged_core else core.start,
-                0 if final or proposal or step.merged_core else depth + 1,
+                core.stop,
+                0,
                 positions,
                 tau,
                 plan,
@@ -593,14 +1143,11 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             else:
                 if proposal:
                     state.store_rows(step.ordered, step.draft_state)
-                self._continue_core(state, prelude_dests)
+                self._continue_core(state, prelude_dests, borrow_bank=step.graph_stack is not None)
 
         if prepared is None:
             state.store_rows(step.ordered, step.state)
         else:
-            if step.graphs is not None and (step.op is LoopOp.PRELUDE or step.ordered[0].last_core):
-                # These outputs can alias a replay buffer that the next use of the graph overwrites.
-                state.inputs = state.inputs.clone()
             pool = self._decode_pool_for(step)
             if pool is None:
                 prepared.packed_state = _InklingBatchState(
@@ -678,12 +1225,18 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             pool = self._decode_state_pool = _InklingDecodeStatePool(step.decode_slot_capacity)
         return pool
 
-    def _continue_core(self, state, prelude_dests=None):
+    def _continue_core(self, state, prelude_dests=None, *, borrow_bank=False):
         model = self.model
         blocks = state.prelude_blocks
-        state.bank = state.stack[blocks + 1 : state.num_blocks + 1].clone()
+        bank = state.stack[blocks + 1 : state.num_blocks + 1]
+        # The next graph stages these blocks before it overwrites the shared
+        # stack. Changing the batch detaches all borrowed state in unpack().
+        state.bank = bank if borrow_bank else bank.clone()
         state.num_blocks = blocks
-        state.stack[blocks].copy_(state.prelude)
+        # A block-aligned CORE starts a new residual block immediately, so its
+        # layers preserve the prelude slot throughout the pass.
+        if model.loop_core.start % model.block_size:
+            state.stack[blocks].copy_(state.prelude)
         if prelude_dests is None:
             prelude_dests = attn_res(
                 state.stack[:blocks],

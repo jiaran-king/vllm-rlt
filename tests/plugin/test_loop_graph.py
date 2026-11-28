@@ -283,10 +283,9 @@ def test_graph_input_layout_ignores_only_singleton_strides():
     assert _graph_input_layout(torch.empty(1, 1, 32)[:, :, ::2]) != _graph_input_layout(captured)
 
 
-@pytest.mark.parametrize(("variable", "targets"), ((True, (3, 1, 2)), (False, (3,))))
-def test_warmup_uses_separate_native_buckets_and_all_legal_decode_targets(
-    monkeypatch, variable, targets
-):
+@pytest.mark.parametrize("variable", (True, False))
+def test_warmup_uses_one_core_per_depth_for_every_exit(monkeypatch, variable):
+    targets = (3,)
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
 
@@ -313,7 +312,7 @@ def test_warmup_uses_separate_native_buckets_and_all_legal_decode_targets(
             entries -= 1  # An incomplete bucket must not be used for FULL padding.
         mode = CUDAGraphMode.PIECEWISE if prefill else CUDAGraphMode.FULL
         for index in range(entries):
-            graphs.entries[mode, index, tokens] = object()
+            graphs.entries[mode, (index,), tokens] = object()
 
     monkeypatch.setattr(graphs, "_warm_shape", warm_shape)
     graphs.warmup(object(), LoopLayout(3, True, True, variable))
@@ -704,7 +703,7 @@ def test_inkling_metadata_disables_only_its_unused_flash_attention_schedule(monk
     relative = object.__new__(Inkling2AttentionMetadataBuilder)
     relative.aot_schedule = True
     other = SimpleNamespace(aot_schedule=True)
-    groups = [[SimpleNamespace(metadata_builders=[relative, other])]]
+    groups = [[SimpleNamespace(layer_names=("q",), metadata_builders=[relative, other])]]
     seen = []
 
     def prepare(self, *args):
@@ -776,3 +775,529 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     assert shared.block_table is next_group.block_table_tensor
     assert separate.seq_idx is not shared.seq_idx
     assert second.build(0, next_group).seq_idx is not shared.seq_idx
+
+
+def test_large_prefill_grid_preserves_limits_and_counts_compact_separately(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.worker.loop_graph import LoopCudaGraphs
+
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[1, 2, 8],
+            prefill_cudagraph_capture_token_sizes=[2, 8, 128, 192, 256, 512, 768, 1024, 2048],
+            max_decode_cudagraph_capture_tokens=8,
+            max_cudagraph_capture_size=1024,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=1024),
+        model_config=SimpleNamespace(max_model_len=1024),
+    )
+    graph = LoopCudaGraphs(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+
+    def capture(runner, requests, tokens, prefill, targets):
+        mode = CUDAGraphMode.PIECEWISE if prefill else CUDAGraphMode.FULL
+        for op in range(4 if prefill and tokens == 192 else 5):
+            graph.entries[mode, (op,), tokens] = object()
+        if not prefill and tokens in graph.compact_sizes:
+            graph.entries[CUDAGraphMode.PIECEWISE, ("compact_core", 1), tokens] = object()
+
+    monkeypatch.setattr(graph, "_warm_shape", capture)
+    graph.warmup(SimpleNamespace(_compact_mixed_core=True), LoopLayout(3, True, True, True))
+    assert graph.padded_piecewise_size(129) == 256
+    assert graph.padded_piecewise_size(769) == 1024
+    assert graph.padded_piecewise_size(1025) is None
+    assert graph.padded_compact_size(3) == 8
+    assert graph.padded_compact_size(9) is None
+    assert not graph.can_run_compact(512)
+
+
+def test_compact_metadata_rebases_whole_groups_and_excludes_padding(monkeypatch):
+    pytest.importorskip("vllm")
+    import numpy as np
+
+    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.worker.loop_state import LoopExecution
+
+    def conv_map(offsets, nreq, ntok, seq_idx, starts, physical):
+        assert ntok == physical
+        counts = offsets.diff()
+        seq_idx.copy_(torch.repeat_interleave(torch.arange(nreq), counts))
+        starts.copy_(torch.repeat_interleave(offsets[:-1], counts))
+        built.append(ntok)
+
+    monkeypatch.setattr(ink, "sconv_seq_metadata", conv_map)
+    built = []
+    state = object.__new__(ink.LoopInklingModelState)
+    state._compact_layers = [
+        [(0, ("q0", "q0_alias"), False), (1, ("conv0",), True)],
+        [(2, ("q1",), False), (3, ("conv1",), True)],
+    ]
+    state._compact_arange = torch.arange(20, dtype=torch.int32)
+    state._compact_query_start = torch.empty_like(state._compact_arange)
+    state._compact_seq_idx = torch.empty_like(state._compact_arange)
+    state._compact_offsets = torch.empty_like(state._compact_arange)
+    # Two different groups of the same depth must keep distinct offsets alive.
+    counts = np.array([1, 1, 2, 1, 3], dtype=np.int32)
+    lens = torch.tensor([8, 11, 12, 13, 15], dtype=torch.int32)
+    offsets = np.array([0, 1, 2, 4, 5, 8], dtype=np.int32)
+    batch = SimpleNamespace(
+        query_start_loc_np=offsets,
+        query_start_loc=torch.from_numpy(offsets),
+        seq_lens=lens,
+        seq_lens_cpu_upper_bound=lens,
+        num_scheduled_tokens=counts,
+    )
+    spans = tuple(
+        LoopSpan(str(idx), 0, int(n), int(idx != 0), last_core=idx >= 3)
+        for idx, n in enumerate(counts)
+    )
+    step = LoopExecution(LoopOp.CORE, spans, {}, {})
+    step.ordered = spans
+    tables = torch.arange(4 * 5 * 2).view(4, 5, 2)
+    slots = torch.arange(4 * 12).view(4, 12)
+    assert state._prepare_compact_core(step, batch, tables, slots, None, None) == {}
+    a, b, c = step.core_group_metadata
+    assert a["q0"] is a["q0_alias"]
+    assert a["conv0"].seq_idx.data_ptr() == state._compact_arange.data_ptr()
+    assert built == [3, 4]
+    for md, start, end, req, query, seq in (
+        (b, 1, 4, 1, [0, 1, 3], [0, 1, 1]),
+        (c, 4, 8, 3, [0, 1, 4], [0, 1, 1, 1]),
+    ):
+        attn, conv = md["q1"], md["conv1"]
+        assert attn.query_start_loc.tolist() == query
+        assert (attn.num_decode_reqs, attn.num_prefill_reqs, attn.num_decode_tokens) == (1, 1, 1)
+        assert attn.query_lens_cpu.tolist() == [1, end - start - 1]
+        assert attn.seq_lens.data_ptr() == lens[req:].data_ptr()
+        assert torch.equal(conv.slot_mapping, slots[3, start:end])
+        assert torch.equal(attn.block_table, tables[2, req : req + 2])
+        assert conv.query_start.tolist() == conv.seq_idx.tolist() == seq
+    assert a["q0"].num_actual_tokens == 1
+
+
+def test_compact_replay_uses_live_depth_slices_and_owns_terminal_outputs(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.worker.loop_state import LoopExecution
+
+    bucket = 8
+    replays = []
+    shared_output = torch.empty(1, bucket, 1)
+    graphs = SimpleNamespace(can_run_compact=lambda tokens: tokens == bucket)
+
+    monkeypatch.setattr(ink, "_compact_conv_bindings", lambda *args: None)
+
+    def run(variant, step, compute, stack, inputs, bank, positions, tau, tags, bindings, **kwargs):
+        mask = tags.bitwise_and(1).bool()
+        assert variant == ("compact_core", 1)
+        groups = ink._compact_groups.get()
+        observed = [(depth, rows.start, rows.stop, md) for depth, rows, md in groups]
+        replays.append((observed, mask.tolist()))
+        assert torch.count_nonzero(stack[:, observed[-1][2] :]) == 0
+        shared_output.copy_(inputs + 5)
+        stack[2:4].copy_(bank + 2)
+        return shared_output
+
+    graphs.run = run
+    adapter = SimpleNamespace(model=SimpleNamespace(loop_core=range(0, 2), block_size=1))
+    continued = []
+
+    def cont(state):
+        continued.append(state.stack.shape[1])
+        state.num_blocks = 1
+        state.bank = state.stack[2:4].clone()
+        state.inputs = state.prelude.unsqueeze(0).float()
+
+    adapter._continue_core = cont
+    saved = []
+    for depths, terminal in (([0, 1, 2], [True, False, True]), ([1, 2], [False, True])):
+        spans = tuple(
+            LoopSpan(str(j), 0, 2, depth, last_core=terminal[j]) for j, depth in enumerate(depths)
+        )
+        store = {}
+        for j, span in enumerate(spans):
+            stack = torch.full((4, 2, 1), j + 1, dtype=torch.bfloat16)
+            store[span.request_id] = {
+                0: ink._InklingState(
+                    stack,
+                    stack[0].clone(),
+                    stack[:1],
+                    stack[2:].clone() if span.depth else None,
+                    1,
+                    1,
+                )
+            }
+        step = LoopExecution(LoopOp.CORE, spans, store, {}, graphs)
+        step.ordered = spans
+        step.compact_core = True
+        step.core_group_metadata = tuple({"depth": d} for d in depths)
+        ink.execute_compact_core(adapter, step, torch.arange(bucket), None)
+        assert [r[:3] for r in replays[-1][0]] == [
+            (d, 2 * j, 2 * j + 2) for j, d in enumerate(depths)
+        ]
+        assert replays[-1][1] == [bool(d) for d in depths for _ in range(2)] + [False] * (
+            8 - 2 * len(depths)
+        )
+        for j, span in enumerate(spans):
+            result = store[str(j)][0]
+            if span.last_core:
+                assert result.bank is None
+                saved.append((result.inputs, result.inputs.clone()))
+            else:
+                assert result.bank is not None and result.num_blocks == 1
+    shared_output.fill_(-100)
+    assert len(replays) == 2 and continued == [2, 2]
+    assert all(torch.equal(tensor, expected) for tensor, expected in saved)
+
+
+@pytest.mark.gpu
+def test_compact_conv_replays_new_depths_and_preserves_unowned_cache():
+    import numpy as np
+    from vllm.models.inkling2.nvidia.ops.sconv import short_conv
+
+    from vllm_rlt.models import inkling_plugin as ink
+
+    device = torch.device("cuda")
+    tokens, channels = 8, 64
+    generator = torch.Generator(device=device).manual_seed(94)
+
+    def values(shape):
+        return torch.randn(shape, device=device, dtype=torch.bfloat16, generator=generator)
+
+    weight = values((channels, 4))
+    x = values((tokens, channels))
+    pos = torch.zeros(tokens, device=device, dtype=torch.int64)
+    owners = tuple(
+        SimpleNamespace(
+            prefix=str(i), kv_cache=values((5, 1, 8, channels)), stream_ranges=[(0, channels)]
+        )
+        for i in range(3)
+    )
+    layer = SimpleNamespace(conv_states=owners)
+    model = SimpleNamespace(layers=[layer], loop_core=range(1))
+    conv = SimpleNamespace(conv_weight=weight, stream=0)
+    tags = torch.empty(tokens, dtype=torch.int32, device=device)
+    bindings = torch.empty((1, 6, 12), dtype=torch.int64, device=device)
+
+    def prepare(layout):
+        start = 0
+        routes = np.full(tokens, -2, dtype=np.int32)
+        positions = torch.zeros_like(pos)
+        groups = []
+        for index, (depth, count, block) in enumerate(layout):
+            rows = slice(start, start + count)
+            local = torch.arange(count, device=device)
+            # Each group has its own request, table view and prior cache history.
+            positions[rows] = local + 2
+            md = SimpleNamespace(
+                block_table=torch.tensor([[block, 0, 0]], dtype=torch.int32, device=device)[:, :2],
+                seq_idx=torch.zeros_like(local, dtype=torch.int32),
+                query_start=torch.zeros_like(local, dtype=torch.int32),
+                slot_mapping=block * 8 + local + 2,
+            )
+            groups.append((depth, rows, {str(depth): md}))
+            routes[rows] = 2 * index + (depth != 0)
+            start += count
+        tags.copy_(torch.from_numpy(routes))
+        pos.copy_(positions)
+        bindings.copy_(ink._compact_conv_bindings(model, groups, device))
+        return groups
+
+    groups = prepare([(0, 2, 1), (1, 3, 2)])
+    ink._compact_conv(conv, owners[0], x, pos, tags, bindings[0])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = ink._compact_conv(conv, owners[0], x, pos, tags, bindings[0])
+    for layout in ([(1, 4, 2), (2, 1, 3)], [(0, 2, 4), (0, 1, 1), (2, 4, 0)]):
+        groups = prepare(layout)
+        reference = [owner.kv_cache.clone() for owner in owners]
+        expected = torch.zeros_like(x)
+        for depth, rows, metadata in groups:
+            md = metadata[str(depth)]
+            short_conv(
+                x[rows],
+                weight,
+                reference[depth],
+                pos[rows],
+                md.block_table,
+                md.seq_idx,
+                md.slot_mapping,
+                md.query_start,
+                0,
+                channels,
+                out=expected[rows],
+            )
+        graph.replay()
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        for owner, cache in zip(owners, reference, strict=True):
+            torch.testing.assert_close(owner.kv_cache, cache, rtol=0, atol=0)
+
+
+def test_repacking_detaches_borrowed_handoff_and_message_bank():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling_plugin import (
+        LoopInklingForConditionalGeneration,
+        _InklingBatchState,
+        _InklingState,
+    )
+
+    stack = torch.arange(8).reshape(4, 2, 1).float()
+    handoff = torch.tensor([[[13.0], [17.0]]])
+    state = _InklingState(stack, stack[0].clone(), handoff, None, 1, 3, uses_graph_stack=True)
+    adapter = SimpleNamespace(model=SimpleNamespace(loop_core=range(6, 18), block_size=6))
+    LoopInklingForConditionalGeneration._continue_core(adapter, state, handoff, borrow_bank=True)
+    assert state.bank.data_ptr() == stack[2:].data_ptr()
+    spans = (LoopSpan("a", 1, 1, 1), LoopSpan("b", 2, 1, 1))
+    saved = {}
+    _InklingBatchState(state, spans, saved, move_rows=True).unpack()
+    stack.fill_(0)
+    handoff.fill_(0)
+    assert saved["b"][2].inputs.item() == 17
+    assert saved["a"][1].bank.flatten().tolist() == [4, 6]
+
+
+@pytest.mark.parametrize("full", (True, False))
+def test_ordinary_metadata_uses_capture_buffers_and_correct_padded_counts(monkeypatch, full):
+    pytest.importorskip("vllm")
+    import numpy as np
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.worker.loop_state import LoopExecution, PreparedBatch, loop_execution
+
+    mode = CUDAGraphMode.FULL if full else CUDAGraphMode.PIECEWISE
+    conv = object.__new__(ink.InklingSconvMetadataBuilder)
+    conv.seq_idx_buffer = torch.empty(6, dtype=torch.int32)
+    conv.query_start_buffer = torch.empty_like(conv.seq_idx_buffer)
+    attn = object.__new__(ink.Inkling2AttentionMetadataBuilder)
+    groups = [
+        [SimpleNamespace(layer_names=("local", "alias"), metadata_builders=[attn])],
+        [SimpleNamespace(layer_names=("conv",), metadata_builders=[conv])],
+    ]
+    tables = tuple(torch.arange(8).reshape(4, 2) + i for i in (0, 4))
+    slots = torch.arange(12).view(2, 6)
+    counts = np.array([1, 1] if full else [1, 3], dtype=np.int32)
+    ntok = int(counts.sum())
+    offsets = np.array([0, 1, ntok, ntok, ntok], dtype=np.int32)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=4 if full else 2,
+        num_tokens=ntok,
+        num_tokens_after_padding=6,
+        max_query_len=None,
+        num_scheduled_tokens=counts,
+        fast_prefill=None,
+        query_start_loc=torch.from_numpy(offsets),
+        query_start_loc_np=offsets,
+        seq_lens=torch.tensor([6, 11, 0, 0]),
+        seq_lens_cpu_upper_bound=torch.tensor([7, 12, 0, 0]),
+    )
+    desc = SimpleNamespace(cg_mode=mode)
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {})
+    step.prepared_batch = PreparedBatch((), desc, batch, (tables, slots))
+    model_state = object.__new__(ink.LoopInklingModelState)
+    model_state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(world_size=1))
+    model_state.mm_prefix_ranges = None
+    maps = []
+    monkeypatch.setattr(ink, "sconv_seq_metadata", lambda *args: maps.append(args))
+    context = loop_execution.set(step)
+    try:
+        md = model_state.prepare_attn(batch, mode, tables, slots, groups, None)
+        assert model_state.prepare_attn(batch, mode, tables, slots, groups, None) is md
+    finally:
+        loop_execution.reset(context)
+    assert len(maps) == 1
+    assert maps[0][1:3] == (4 if full else 2, ntok)
+    assert maps[0][-1] == 6
+    assert md["conv"].seq_idx.data_ptr() == conv.seq_idx_buffer.data_ptr()
+    assert md["local"] is md["alias"]
+    relative = md["local"]
+    assert relative.max_seq_len == 12
+    assert relative.num_actual_tokens == (6 if full else 4)
+    assert relative.num_decode_tokens == (6 if full else 1)
+    assert relative.num_prefill_reqs == (0 if full else 1)
+
+
+def test_compact_reuses_physical_batch_after_unpacking_live_rows(monkeypatch):
+    pytest.importorskip("vllm")
+    import numpy as np
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.loop_model_runner import LoopModelRunner
+    from vllm_rlt.worker.loop_state import LoopExecution, PreparedBatch, loop_execution
+
+    class RequestBatch(SimpleNamespace):
+        def _replace(self, **kwargs):
+            return RequestBatch(**(vars(self) | kwargs))
+
+    counts = np.ones(2, dtype=np.int32)
+    batch = RequestBatch(
+        req_ids=["b", "a"],
+        num_tokens=2,
+        num_scheduled_tokens=counts,
+        idx_mapping_np=np.array([1, 0]),
+        prefill_len_np=counts,
+        num_computed_prefill_tokens_np=counts,
+        is_prefilling_np=counts == 0,
+        prefill_runs_as_decode_np=None,
+    )
+    spans = (LoopSpan("b", 2, 1, 1), LoopSpan("a", 3, 1, 0))
+    step = LoopExecution(LoopOp.CORE, spans, {}, {})
+    step.compact_core = True
+    runner = object.__new__(LoopModelRunner)
+    runner._loop_graphs = SimpleNamespace(padded_compact_size=lambda n: 4)
+    descriptor = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 4, None)
+    rows = (("a", 0, 3, 1, False), ("b", 1, 2, 1, False))
+
+    def input_rows(step, sorted_batch, _):
+        assert sorted_batch.req_ids == ["a", "b"]
+        return rows
+
+    monkeypatch.setattr(runner, "_input_rows", input_rows)
+    unpacked = []
+    inputs = SimpleNamespace(req_ids=["a", "b"])
+    runner._prepared_batch = PreparedBatch(
+        rows, descriptor, inputs, packed_state=SimpleNamespace(unpack=lambda: unpacked.append(True))
+    )
+    context = loop_execution.set(step)
+    try:
+        assert runner.prepare_inputs(None, batch, descriptor, 0) is inputs
+    finally:
+        loop_execution.reset(context)
+    assert unpacked == [True] and step.prepared_batch is None
+    assert step.ordered == spans[::-1] and step.padded_tokens == 4
+
+
+def test_uniform_views_refresh_live_lengths_and_rebind_changed_tables():
+    pytest.importorskip("vllm")
+    import numpy as np
+
+    from vllm_rlt.models import inkling_plugin as ink
+
+    state = object.__new__(ink.LoopInklingModelState)
+    state._compact_layers = [[(0, ("a", "b"), False), (1, ("conv",), True)]]
+    state._compact_arange = torch.arange(9, dtype=torch.int32)
+    inputs = SimpleNamespace(max_num_reqs=8, seq_lens=torch.zeros(8, dtype=torch.int32))
+
+    def tables(base):
+        return SimpleNamespace(
+            input_block_table_ptrs=object(),
+            input_block_tables=torch.arange(48).view(2, 8, 3) + base,
+            slot_mappings=torch.arange(16).view(2, 8) + base,
+        )
+
+    old = tables(0)
+    state.bind_uniform_buffers(object(), inputs, old)
+    lengths = np.arange(8, dtype=np.int32)
+
+    def get():
+        return state._uniform_metadata(0, 2, 3, 3, 3, 3, lengths)
+
+    first = get()
+    assert first["a"] is first["b"] and first["a"].max_seq_len == 4
+    lengths += 100
+    assert get() is first and first["a"].seq_lens_cpu.tolist() == [102, 103, 104]
+    assert first["a"].max_seq_len == 104
+    assert first["conv"].seq_idx.tolist() == [0, 1, 2]
+    assert first["conv"].slot_mapping.tolist() == [10, 11, 12]
+    state.bind_uniform_buffers(object(), inputs, tables(500))
+    second = get()
+    assert second is not first
+    assert second["conv"].slot_mapping.tolist() == [510, 511, 512]
+
+
+@pytest.mark.gpu
+def test_compact_mix_matches_native_fused_reduction():
+    from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
+
+    from vllm_rlt.models.inkling_plugin import _CompactMix
+
+    tokens, hidden = 73, 2304
+    generator = torch.Generator(device="cuda").manual_seed(512)
+
+    def rand(shape, dtype=torch.bfloat16):
+        return torch.randn(shape, dtype=dtype, device="cuda", generator=generator)
+
+    positions = torch.arange(tokens, device="cuda", dtype=torch.int64)
+    table = torch.arange(10, device="cuda", dtype=torch.int32).view(1, -1)
+    zeros = torch.zeros(tokens, device="cuda", dtype=torch.int32)
+    x, weight = rand((tokens, hidden)), rand((hidden, 4))
+    cache = rand((10, 1, 8, hidden))
+    stack = rand((2, tokens, hidden))
+    conv_out = torch.empty_like(x)
+    mix = _CompactMix(x, positions)
+    for queries, use_norm, last in ((1, False, None), (3, True, rand(x.shape))):
+        query = rand((queries, hidden), torch.float32)
+        norm = SimpleNamespace(weight=rand(query.shape), eps=1.0e-6) if use_norm else None
+        expected = conv_mix(
+            x,
+            weight,
+            cache,
+            positions,
+            table,
+            zeros,
+            positions,
+            zeros,
+            0,
+            hidden,
+            conv_out,
+            None,
+            None,
+            stack,
+            last,
+            query,
+            None if norm is None else norm.weight,
+            0.0 if norm is None else norm.eps,
+        )
+        actual = mix(conv_out, stack, last, query, norm)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_compact_decode_gather_reuses_views_and_clears_dirty_rows(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.worker import loop_model_runner as runner_module
+
+    calls = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append((grid, args, kwargs))
+
+            return launch
+
+    monkeypatch.setattr(runner_module, "_gather_block_tables_kernel", Kernel())
+    runner = object.__new__(runner_module.LoopModelRunner)
+    counts = torch.ones((2, 8), dtype=torch.int32)
+    tables = SimpleNamespace(
+        input_block_table_ptrs=object(),
+        block_table_ptrs=object(),
+        input_block_tables=(counts, counts.clone()),
+        block_table_strides=object(),
+        num_kv_cache_groups=2,
+        num_blocks=SimpleNamespace(gpu=counts),
+        _num_dirty_rows=7,
+        sliding_window_reach=object(),
+        block_sizes_tensor=object(),
+        has_sliding_window_groups=True,
+        slot_mappings=torch.arange(16).view(2, 8),
+    )
+    runner.block_tables = tables
+    runner.req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([31, 32]))
+    )
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens_after_padding=4,
+        idx_mapping=torch.tensor([1, 0]),
+    )
+    a = runner._gather_compact_decode_tables(batch)
+    assert runner._gather_compact_decode_tables(batch) is a
+    assert [call[0] for call in calls] == [(2, 7), (2, 4)]
+    assert calls[0][1][7] is runner.req_states.num_computed_tokens.gpu
+    assert calls[0][2]["MASK_SLIDING_WINDOW"] and tables._num_dirty_rows == 2
+    assert a[1].shape == (2, 4)

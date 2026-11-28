@@ -10,6 +10,7 @@ from vllm.logger import init_logger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
+from vllm.v1.worker.gpu.block_table import _gather_block_tables_kernel
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.workspace import lock_workspace
 
@@ -153,9 +154,25 @@ class LoopModelRunner(GPUModelRunner):
                     else batch_req_state.prefill_runs_as_decode_np[order]
                 ),
             )
+            step.uniform_decode = batch_req_state.num_tokens == len(order) and not any(
+                span.prefill for span in step.spans
+            )
+            if self._loop_graphs is not None:
+                tokens = self._loop_graphs.padded_compact_size(batch_req_state.num_tokens)
+                if tokens is not None:
+                    step.padded_tokens = tokens
+                    batch_desc = replace(
+                        batch_desc,
+                        cg_mode=CUDAGraphMode.PIECEWISE,
+                        num_reqs=None,
+                        num_tokens=tokens,
+                        uniform_token_count=None,
+                        max_query_len=None,
+                    )
         rows = self._input_rows(step, batch_req_state, num_active_loras)
         if (
             rows is not None
+            and not step.compact_core
             and self._loop_graphs is not None
             and self.parallel_config.tensor_parallel_size == 1
         ):
@@ -190,7 +207,12 @@ class LoopModelRunner(GPUModelRunner):
         ):
             by_id = {span.request_id: span for span in step.spans}
             step.ordered = tuple(by_id[req_id] for req_id in prepared.inputs.req_ids)
-            step.prepared_batch = prepared
+            if step.compact_core:
+                # The compact graph loads individual span states while still
+                # reusing MRv2 inputs and physical KV tables for identical rows.
+                prepared.unpack_state()
+            else:
+                step.prepared_batch = prepared
             return prepared.inputs
 
         self._clear_prepared_batch()
@@ -235,7 +257,8 @@ class LoopModelRunner(GPUModelRunner):
             else None
         )
         if step is not None:
-            step.prepared_batch = self._prepared_batch
+            if not step.compact_core:
+                step.prepared_batch = self._prepared_batch
             by_id = defaultdict(list)
             for span in step.spans:
                 by_id[span.request_id].append(span)
@@ -274,7 +297,6 @@ class LoopModelRunner(GPUModelRunner):
     def _input_rows(self, step, batch_req_state, num_active_loras):
         if (
             step is None
-            or step.compact_core
             or num_active_loras
             or batch_req_state.num_draft_tokens_np is not None
             or (batch_req_state.has_prefill and self.fast_prefill is not None)
@@ -282,6 +304,7 @@ class LoopModelRunner(GPUModelRunner):
             or not self._can_reuse_inputs(step.spans)
             or (
                 step.op is LoopOp.CORE
+                and not step.compact_core
                 and not step.merged_core
                 and len({(span.depth, span.last_core) for span in step.spans}) > 1
             )
@@ -305,6 +328,42 @@ class LoopModelRunner(GPUModelRunner):
             rows.append((req_id, int(slot), span.token_start, span.token_count, bool(prefilling)))
         return tuple(rows)
 
+    def _gather_compact_decode_tables(self, batch):
+        tables = self.block_tables
+        rows = batch.num_reqs_after_padding
+        tokens = batch.num_tokens_after_padding
+        # MRv2 clears dirty trailing rows and masks freed sliding-window blocks.
+        # Its default gather also creates a fresh view of every table on each
+        # submit. Compact execution revisits the same physical shapes frequently.
+        n = max(rows, tables._num_dirty_rows)
+        tables._num_dirty_rows = batch.num_reqs
+        _gather_block_tables_kernel[(tables.num_kv_cache_groups, n)](
+            batch.idx_mapping,
+            tables.block_table_ptrs,
+            tables.input_block_table_ptrs,
+            tables.block_table_strides,
+            tables.num_blocks.gpu,
+            tables.num_blocks.gpu.stride(0),
+            batch.num_reqs,
+            self.req_states.num_computed_tokens.gpu,
+            tables.sliding_window_reach,
+            tables.block_sizes_tensor,
+            MASK_SLIDING_WINDOW=tables.has_sliding_window_groups,
+            BLOCK_SIZE=1024,
+        )
+        if getattr(self, "_compact_table_owner", None) is not tables.input_block_table_ptrs:
+            self._compact_table_owner = tables.input_block_table_ptrs
+            self._compact_table_views = {}
+        shape = rows, tokens
+        views = self._compact_table_views.get(shape)
+        if views is None:
+            views = (
+                tuple(t[:rows] for t in tables.input_block_tables),
+                tables.slot_mappings[:, :tokens],
+            )
+            self._compact_table_views[shape] = views
+        return views
+
     def prepare_attn(self, input_batch):
         prepared = self._prepared_batch
         if prepared is None or prepared.inputs is not input_batch:
@@ -312,14 +371,20 @@ class LoopModelRunner(GPUModelRunner):
         if prepared.attention is None:
             if prepared.decode_slots_prepared:
                 tables = self.block_tables
-                prepared.attention = (
-                    tables.gather_block_tables(
-                        input_batch.idx_mapping,
-                        num_reqs_padded=input_batch.num_reqs_after_padding,
-                        num_computed_tokens=self.req_states.num_computed_tokens.gpu,
-                    ),
-                    tables.slot_mappings[:, : input_batch.num_tokens_after_padding],
-                )
+                if getattr(self, "_compact_mixed_core", False):
+                    prepared.attention = self._gather_compact_decode_tables(input_batch)
+                else:
+                    prepared.attention = (
+                        tables.gather_block_tables(
+                            input_batch.idx_mapping,
+                            num_reqs_padded=input_batch.num_reqs_after_padding,
+                            num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+                        ),
+                        tables.slot_mappings[:, : input_batch.num_tokens_after_padding],
+                    )
+                bind = getattr(getattr(self, "model_state", None), "bind_uniform_buffers", None)
+                if bind is not None:
+                    bind(input_batch, self.input_buffers, tables)
             else:
                 prepared.attention = super().prepare_attn(input_batch)
         return prepared.attention

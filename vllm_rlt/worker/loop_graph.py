@@ -284,8 +284,10 @@ class _GraphEntry:
     def stage_metadata(self, metadata):
         if self.full_metadata is not None:
             return self.full_metadata.stage(metadata)
-        assert self.piecewise_metadata is not None
-        return self.piecewise_metadata.stage(metadata)
+        if self.piecewise_metadata is not None:
+            return self.piecewise_metadata.stage(metadata)
+        # Compact attention reads live metadata and its graph stages convolution bindings.
+        return metadata
 
     def stage_inputs(self, inputs):
         copies = []
@@ -352,6 +354,7 @@ class LoopCudaGraphs:
         else:
             self.decode_sizes = ()
         self.sizes = frozenset(self.prefill_sizes + self.decode_sizes)
+        self.compact_sizes: tuple[int, ...] = ()
         self.entries = {}
         self.capture_stream = torch.cuda.Stream()
         self._capture_metadata: _FullGraphMetadata | None = None
@@ -365,24 +368,34 @@ class LoopCudaGraphs:
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
-        # Every legal target runs the same prefix. Only its terminal CORE differs.
-        decode_targets = (depth, *range(1, depth)) if layout.variable_depth else (depth,)
-        steps_per_decode = depth + 2 + len(decode_targets) - 1
+        # The final CORE mix is always a coda handoff. Continuing requests
+        # restart from their prelude, so one pass captures every legal exit.
+        targets = (depth,)
+        steps_per_decode = depth + 2
         self.warming_up = True
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
         captured_piecewise_sizes = []
-        piecewise_targets = (
-            (depth,)
-            if full_decode and not getattr(runner, "_merge_prefill_core", False)
-            else decode_targets
+        compact = getattr(runner, "_compact_mixed_core", False) and layout.variable_depth
+        # Keep all four controller streams in Inkling's small-row regime.
+        # On SM90 larger, differently sized slices can select different BF16
+        # GEMM reductions, which changes expert routing even with identical KV.
+        self.compact_sizes = tuple(
+            t
+            for t in self.decode_sizes
+            if compact and 2 <= t <= 64 and self.mode.mixed_mode() is CUDAGraphMode.PIECEWISE
         )
         try:
             for tokens in reversed(self.decode_sizes):
-                before = len(self.entries)
-                self._warm_shape(runner, tokens, tokens, False, decode_targets)
+                self._warm_shape(runner, tokens, tokens, False, targets)
                 if full_decode:
-                    captured = len(self.entries) - before
+                    captured = len(
+                        {
+                            key[1]
+                            for key in self.entries
+                            if key[0] is CUDAGraphMode.FULL and key[2] == tokens
+                        }
+                    )
                     if captured == steps_per_decode:
                         captured_decode_sizes.append(tokens)
                     else:
@@ -394,21 +407,33 @@ class LoopCudaGraphs:
                         )
             for tokens in reversed(self.prefill_sizes):
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
-                self._warm_shape(runner, requests, tokens, True, piecewise_targets)
-                captured = sum(
-                    key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens for key in self.entries
-                )
-                if captured >= depth + 1 + len(piecewise_targets):
+                self._warm_shape(runner, requests, tokens, True, targets)
+                variants = {
+                    key[1]
+                    for key in self.entries
+                    if key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens
+                }
+                if sum(v[0] != "compact_core" for v in variants) == steps_per_decode:
                     captured_piecewise_sizes.append(tokens)
+            self.compact_sizes = tuple(
+                sorted(
+                    {
+                        key[2]
+                        for key in self.entries
+                        if key[0] is CUDAGraphMode.PIECEWISE and key[1][0] == "compact_core"
+                    }
+                )
+            )
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
                 "FULL decode batches=%s with %d graphs per batch, "
-                "PIECEWISE prefill capture sizes=%s",
+                "PIECEWISE prefill capture sizes=%s, compact CORE sizes=%s",
                 "memory estimate capture" if profile_only else "startup warmup",
                 len(self.entries),
                 sorted(captured_decode_sizes),
                 steps_per_decode,
                 sorted(captured_piecewise_sizes),
+                self.compact_sizes,
             )
             self.warmed_up = not profile_only
             if self.warmed_up:
@@ -417,6 +442,13 @@ class LoopCudaGraphs:
         finally:
             self.warming_up = False
             self._capture_stacks.clear()
+
+    def can_run_compact(self, tokens):
+        return tokens in self.compact_sizes
+
+    def padded_compact_size(self, tokens):
+        index = bisect_left(self.compact_sizes, tokens)
+        return self.compact_sizes[index] if index < len(self.compact_sizes) else None
 
     def padded_decode_size(self, tokens):
         index = bisect_left(self.full_decode_sizes, tokens)
@@ -514,6 +546,39 @@ class LoopCudaGraphs:
                             )
                         finally:
                             loop_execution.reset(context)
+                        if (
+                            op is LoopOp.PRELUDE
+                            and not prefill
+                            and tokens in getattr(self, "compact_sizes", ())
+                        ):
+                            # A single depth is sufficient to capture the shared tensor
+                            # program. The eager breaks resolve the active slices on replay.
+                            compact_rows = tuple(replace(span, last_core=True) for span in spans)
+                            compact = LoopExecution(
+                                LoopOp.CORE,
+                                compact_rows,
+                                {
+                                    k: {
+                                        pos: state.rows(0, state.prelude.size(0), copy=False)
+                                        for pos, state in values.items()
+                                    }
+                                    for k, values in states.items()
+                                },
+                                {},
+                                self,
+                            )
+                            compact.compact_core = True
+                            compact.context_limit = step.context_limit
+                            compact.ordered = compact_rows
+                            compact.core_group_metadata = (attn.attn_metadata,)
+                            handle = loop_execution.set(compact)
+                            try:
+                                model(
+                                    input_ids=inputs.input_ids[:tokens],
+                                    positions=inputs.positions[:tokens],
+                                )
+                            finally:
+                                loop_execution.reset(handle)
         finally:
             self._capture_metadata = None
             self._capture_piecewise = None
@@ -533,7 +598,11 @@ class LoopCudaGraphs:
             if prepared is not None
             else sum(span.token_count for span in step.ordered)
         )
-        mode = self.mode.decode_mode() if uniform_decode else self.mode.mixed_mode()
+        mode = (
+            self.mode.decode_mode()
+            if uniform_decode and not step.compact_core
+            else self.mode.mixed_mode()
+        )
         if mode is CUDAGraphMode.FULL and not uniform_decode:
             # Inkling's full prefill attention chooses its plan with host sequence lengths.
             mode = CUDAGraphMode.NONE
@@ -571,8 +640,8 @@ class LoopCudaGraphs:
                 mode,
                 function,
                 inputs,
-                self._capture_metadata,
-                self._capture_piecewise,
+                None if step.compact_core else self._capture_metadata,
+                None if step.compact_core else self._capture_piecewise,
                 stack_input_blocks=stack_input_blocks,
                 padding=padding,
                 persistent_inputs=self._capture_inputs,
