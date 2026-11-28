@@ -8,13 +8,13 @@ import torch
 from vllm_rlt.core.loop import LoopOp, LoopSpan
 
 
-def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch):
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch, device):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
-    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+    from vllm_rlt.models import inkling_plugin as inkling
     from vllm_rlt.worker import loop_model_runner as runner_module
     from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
@@ -30,35 +30,40 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
         num_computed_tokens_np: np.ndarray
         seq_lens_cpu_upper_bound: torch.Tensor
         query_start_loc: torch.Tensor
+        fast_prefill: None = None
 
-    tensor = torch.zeros(8, dtype=torch.int32)
+    width = 8
+    tensor = torch.zeros(width, dtype=torch.int32, device=device)
     buffers = SimpleNamespace(
-        max_num_reqs=8,
+        max_num_reqs=width,
         input_ids=tensor.clone(),
         positions=tensor.clone(),
         seq_lens=tensor,
-        query_start_loc=tensor,
+        query_start_loc=torch.zeros(width + 1, dtype=torch.int32, device=device),
         is_padding=tensor,
     )
-    computed = np.array([10, 40, 20, 32], dtype=np.int32)
+    computed = np.zeros(width, dtype=np.int32)
     reqs = SimpleNamespace(
         num_computed_tokens_np=computed,
-        num_computed_tokens=SimpleNamespace(gpu=torch.from_numpy(computed)),
+        num_computed_tokens=SimpleNamespace(gpu=tensor.clone()),
         prefill_len=SimpleNamespace(gpu=tensor),
         all_token_ids=SimpleNamespace(gpu=tensor),
         last_sampled_tokens=tensor,
         next_prefill_tokens=tensor[:1],
     )
-    gathers, builds, kernel_inputs, conv_updates = [], [], [], []
+    builds, refreshes, gathers = [], [], []
+    block_tables = (tensor[:, None], tensor[:, None])
 
     def gather(indices, *, num_reqs_padded, num_computed_tokens):
         gathers.append(indices.tolist())
-        return (tensor[:num_reqs_padded],)
+        return block_tables
 
     tables = SimpleNamespace(
         cp_size=1,
-        num_kv_cache_groups=1,
-        slot_mappings=tensor[None, :],
+        num_kv_cache_groups=2,
+        input_block_table_ptrs=object(),
+        input_block_tables=block_tables,
+        slot_mappings=torch.zeros(2, width, dtype=torch.long, device=device),
         gather_block_tables=gather,
         block_table_ptrs=tensor,
         block_table_strides=tensor,
@@ -66,22 +71,30 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
         slot_mapping_enabled=tensor,
     )
 
+    def write_input_geometry(indices):
+        n = len(indices)
+        buffers.query_start_loc.copy_(torch.arange(width + 1).clamp(max=n))
+        buffers.seq_lens.zero_()
+        buffers.seq_lens[:n] = reqs.num_computed_tokens.gpu[indices] + 1
+
     def build(output, state, descriptor, *, prepare_decode_slots):
-        assert prepare_decode_slots
+        assert prepare_decode_slots and descriptor.num_reqs == descriptor.num_tokens == width
         ids = state.idx_mapping_np
+        indices = torch.as_tensor(ids, device=device)
         n = len(ids)
-        builds.append(ids.tolist())
+        builds.append(state.req_ids)
+        write_input_geometry(indices)
         return Batch(
             state.req_ids,
-            torch.from_numpy(ids),
+            indices,
             ids,
             n,
             n,
-            descriptor.num_reqs,
-            descriptor.num_tokens,
+            width,
+            width,
             computed[ids],
-            torch.zeros(descriptor.num_reqs),
-            torch.arange(descriptor.num_reqs + 1),
+            buffers.seq_lens.cpu().clone(),
+            buffers.query_start_loc,
         )
 
     builder = SimpleNamespace(
@@ -89,33 +102,55 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
         requests=reqs,
         block_tables=tables,
         prepare=build,
-        logit_counts=torch.arange(9),
+        logit_counts=torch.arange(width + 1, device=device),
         logit_rows=tensor,
     )
 
-    class Kernel:
+    class InputKernel:
         def __getitem__(self, grid):
             def refresh(indices, offsets, computed_on_device, *args):
-                kernel_inputs.append((indices.tolist(), computed_on_device[indices].tolist()))
+                refreshes.append((indices.tolist(), computed_on_device[indices].tolist()))
+                write_input_geometry(indices)
 
             return refresh
 
-    monkeypatch.setattr(runner_module, "_prepare_rows", Kernel())
-    monkeypatch.setattr(
-        runner_module, "sconv_seq_metadata", lambda *args: conv_updates.append(args[1:3])
+    monkeypatch.setattr(runner_module, "_prepare_rows", InputKernel())
+    if device == "cpu":
+        # The pinned SConv primitive is CUDA-only. Exercise its persistent
+        # output-buffer contract on CPU and the real implementation on H20.
+        def sconv(offsets, requests, actual, seq_idx, query_start, padded):
+            positions = torch.arange(actual, dtype=offsets.dtype)
+            rows = torch.searchsorted(offsets[1 : requests + 1], positions, right=True)
+            seq_idx[:padded].zero_()
+            query_start[:padded].zero_()
+            seq_idx[:actual] = rows
+            query_start[:actual] = offsets[rows]
+
+        monkeypatch.setattr(inkling, "sconv_seq_metadata", sconv)
+
+    groups = object()
+    model_state = object.__new__(inkling.LoopInklingModelState)
+    model_state._bound_attn_groups = groups
+    model_state._ordinary_bindings = [(0, ("attn",), False), (1, ("conv",), True)]
+    model_state._ordinary_conv = SimpleNamespace(
+        seq_idx_buffer=tensor.clone(), query_start_buffer=tensor.clone()
     )
+    model_state._uniform_sconv_shape = model_state.mm_prefix_ranges = None
+    model_state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(world_size=1))
+    model_state.num_new_sampled_tokens_per_step = 1
     runner = object.__new__(runner_module.LoopModelRunner)
     runner._loop_graphs = SimpleNamespace(
-        mode=CUDAGraphMode.FULL_AND_PIECEWISE, padded_decode_size=lambda n: 4 if n == 3 else n
+        mode=CUDAGraphMode.FULL_AND_PIECEWISE, padded_decode_size=lambda n: width
     )
     runner._early_uva_release = True
     runner._ordinary_inputs = builder
     runner._decode_cohorts = {}
-    runner._cohort_limit = 4
-    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1, world_size=1)
+    runner._cohort_limit = 8
+    runner.parallel_config = model_state.vllm_config.parallel_config
+    runner.parallel_config.tensor_parallel_size = 1
     runner.model_config = SimpleNamespace(rswa_window=None)
-    runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1)
-    runner.req_states, runner.block_tables = reqs, tables
+    runner.model_state = model_state
+    runner.input_buffers, runner.req_states, runner.block_tables = buffers, reqs, tables
     runner._prepared_batch = runner.pcp_manager = runner.ubatch_runner = runner.speculator = (
         runner.fast_prefill
     ) = None
@@ -123,8 +158,11 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
     runner._wavefront_prefill = runner._decode_pipeline = False
     runner.dcp_size = 1
 
-    def prepare(ids, slots):
-        n = len(ids)
+    def prepare(cohort, slots, base):
+        n = len(slots)
+        ids = [f"{cohort}-{i}" for i in range(n)]
+        computed[slots] = np.arange(base - 1, base - 1 + n)
+        reqs.num_computed_tokens.gpu.copy_(torch.from_numpy(computed))
         state = SimpleNamespace(
             req_ids=ids,
             idx_mapping_np=np.array(slots),
@@ -143,28 +181,51 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
         ctx = loop_execution.set(step)
         try:
             batch = runner.prepare_inputs(None, state, desc, 0)
-            runner.prepare_attn(batch)
+            blocks, mapping = runner.prepare_attn(batch)
+            metadata = model_state.prepare_attn(batch, desc.cg_mode, blocks, mapping, groups, None)
             assert [s.request_id for s in step.ordered] == ids
-            return step.prepared_batch
+            conv, attn = metadata["conv"], metadata["attn"]
+            return batch, (
+                conv.seq_idx.tolist(),
+                conv.query_start.tolist(),
+                attn.seq_lens_cpu.tolist(),
+                attn.max_seq_len,
+            )
         finally:
             loop_execution.reset(ctx)
 
-    original = prepare(["a", "b", "c"], [2, 0, 1])
-    attention = Inkling2AttentionMetadata(
-        4, 1, tensor, 40, tensor, tensor, tensor, seq_lens_cpu=np.zeros(4)
-    )
-    conv = InklingSconvMetadata(tensor, tensor, tensor[:4], tensor[:4])
-    original.metadata = {"attn": attention, "conv1": conv, "conv2": conv}
-    prepare(["c", "a"], [1, 2])
-    computed += 5
-    restored = prepare(["a", "b", "c"], [2, 0, 1])
-    assert restored is not original and restored.metadata is original.metadata
-    assert kernel_inputs == [([2, 0, 1], [25, 15, 45])]
-    assert conv_updates == [(3, 3)]
-    assert restored.inputs.seq_lens_cpu_upper_bound.tolist() == [26, 16, 46, 0]
-    assert attention.seq_lens_cpu.tolist() == [26, 16, 46, 0] and attention.max_seq_len == 46
-    assert original.inputs.num_computed_tokens_np.tolist() == [20, 10, 40]
-    assert gathers == [[2, 0, 1], [1, 2], [2, 0, 1]]
-    # MRv2 may recycle a slot under the same request ID. Rebuild the GPU mapping.
-    assert prepare(["a", "b", "c"], [3, 0, 1]).metadata is None
-    assert builds == [[2, 0, 1], [1, 2], [3, 0, 1]]
+    five = [2, 0, 4, 3, 1]
+    six = [*five, 5]
+    steps = [("a", five, 100), ("b", six, 200), ("a", five, 300), ("c", six, 400), ("d", five, 500)]
+    expected, observed, batches = [], [], []
+    for cohort, slots, base in steps:
+        n = len(slots)
+        rows = list(range(n)) + [0] * (width - n)
+        lengths = list(range(base, base + n)) + [0] * (width - n)
+        expected.append((rows, rows, lengths, base + n - 1))
+        batch, values = prepare(cohort, slots, base)
+        observed.append(values)
+        batches.append(batch)
+    assert batches[2].idx_mapping is batches[0].idx_mapping
+    assert batches[0].num_computed_tokens_np.tolist() == list(range(99, 104))
+    assert batches[2].seq_lens_cpu_upper_bound.tolist() == expected[2][2]
+    assert refreshes == [(five, list(range(299, 304)))]
+    assert gathers == [five, six, five, six, five]
+    assert len(builds) == 4
+    # Keep both regressions visible even when an earlier transition fails.
+    errors = [
+        (i + 1, field, got, want)
+        for i, (actual, reference) in enumerate(zip(observed, expected, strict=True))
+        for field, got, want in zip(
+            ("seq_idx", "query_start", "seq_lens_cpu", "max_seq_len"),
+            actual,
+            reference,
+            strict=True,
+        )
+        if got != want
+    ]
+    assert errors == []
+
+    # MRv2 may also recycle a slot under the same request ID.
+    moved, _ = prepare("a", [7, *five[1:]], 600)
+    assert moved.idx_mapping is not batches[0].idx_mapping and len(builds) == 5

@@ -9,15 +9,13 @@ import torch
 from vllm import envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
-from vllm.models.inkling.nvidia.ops.sconv import sconv_seq_metadata
-from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
-from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
 from vllm.triton_utils import triton
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 from vllm.v1.worker.gpu.block_table import _gather_block_tables_kernel
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.workspace import lock_workspace
 
@@ -34,60 +32,13 @@ logger = init_logger("vllm.rlt.loop_model_runner")
 
 @dataclass(slots=True)
 class _DecodeCohort:
-    prepared: PreparedBatch
-    metadata_source: dict | None = None
-    attention_groups: tuple = ()
-    conv_groups: tuple = ()
-
-    def refresh_metadata(self, batch):
-        metadata = self.prepared.metadata
-        if metadata is None:
-            return None
-        if self.metadata_source is not metadata:
-            # These Inkling builders borrow the runner's stable GPU buffers.
-            # FA3 schedules and other backends can own per-batch temporaries.
-            unique = {id(value): value for value in metadata.values()}.values()
-            if not all(
-                type(m) is InklingSconvMetadata
-                or (
-                    type(m) is Inkling2AttentionMetadata
-                    and m.scheduler_metadata is None
-                    and m.mm_prefix_query_range_tensor is None
-                    and m.rswa_prefix_lens is None
-                )
-                for m in unique
-            ):
-                return None
-            self.metadata_source = metadata
-            self.attention_groups = tuple(m for m in unique if type(m) is Inkling2AttentionMetadata)
-            self.conv_groups = tuple(
-                {
-                    (m.seq_idx.data_ptr(), m.query_start.data_ptr()): m
-                    for m in unique
-                    if type(m) is InklingSconvMetadata
-                }.values()
-            )
-        lengths = batch.seq_lens_cpu_upper_bound.numpy()
-        max_length = int(lengths.max())
-        for group in self.attention_groups:
-            group.seq_lens_cpu = lengths[: len(group.seq_lens_cpu)]
-            group.max_seq_len = max_length
-        for group in self.conv_groups:
-            sconv_seq_metadata(
-                batch.query_start_loc,
-                batch.num_reqs,
-                batch.num_tokens,
-                group.seq_idx,
-                group.query_start,
-                len(group.seq_idx),
-            )
-        return metadata
+    inputs: InputBatch
 
     def refresh_inputs(self, builder, state):
         # Row IDs and slot order match. Re-run the same ordinary-input kernel
         # on the current device token and KV state, using immutable GPU indices
         # and the one-token prefix sums already owned by the builder.
-        batch = self.prepared.inputs
+        batch = self.inputs
         buf, req, tables = builder.buffers, builder.requests, builder.block_tables
         n, padded = batch.num_reqs, batch.num_tokens_after_padding
         groups = tables.num_kv_cache_groups
@@ -388,7 +339,7 @@ class LoopModelRunner(GPUModelRunner):
                 cohort_key = (tuple(batch_req_state.req_ids), batch_desc)
                 cohort = self._decode_cohorts.get(cohort_key)
                 if cohort is not None and not np.array_equal(
-                    cohort.prepared.inputs.idx_mapping_np, batch_req_state.idx_mapping_np
+                    cohort.inputs.idx_mapping_np, batch_req_state.idx_mapping_np
                 ):
                     cohort = None
             if cohort is not None:
@@ -412,18 +363,12 @@ class LoopModelRunner(GPUModelRunner):
             if rows is not None
             else None
         )
-        if cohort_key is not None:
-            prepared = self._prepared_batch
-            assert prepared is not None
-            if cohort is None:
-                if len(self._decode_cohorts) >= self._cohort_limit:
-                    del self._decode_cohorts[next(iter(self._decode_cohorts))]
-                self._decode_cohorts[cohort_key] = _DecodeCohort(prepared)
-            else:
-                prepared.metadata = cohort.refresh_metadata(batch)
-                if prepared.metadata is not None:
-                    prepared.metadata_layout = cohort.prepared.metadata_layout
-                cohort.prepared = prepared
+        if cohort_key is not None and cohort is None:
+            # Cache immutable input rows only. Inkling model state owns both the
+            # SConv buffers and the CPU length arrays borrowed by its shape cache.
+            if len(self._decode_cohorts) >= self._cohort_limit:
+                del self._decode_cohorts[next(iter(self._decode_cohorts))]
+            self._decode_cohorts[cohort_key] = _DecodeCohort(batch)
         if step is not None:
             if not step.compact_core:
                 step.prepared_batch = self._prepared_batch
