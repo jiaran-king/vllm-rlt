@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -164,3 +166,87 @@ def test_hopper_decode_keeps_subgroup_split_rounding(local):
     out = torch.zeros_like(ref)
     view._decode_attention(md, cache, q, rel, gate, sinks, out, 1, tokens)
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("width", "native_queries"), [(2304, 1), (2304, 3), (4608, 1), (4608, 3)])
+def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries):
+    pytest.importorskip("vllm")
+    from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm
+    from vllm.triton_utils import triton
+
+    from vllm_rlt.models.inkling_compact_blend import _compact_blend
+    from vllm_rlt.models.inkling_plugin import _CompactMix
+
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("Hopper compact decode")
+    device = "cuda"
+    gen = torch.Generator(device=device).manual_seed(27)
+    tokens = 32
+
+    def random(shape, dtype):
+        return torch.randn(shape, dtype=dtype, device=device, generator=gen)
+
+    stack = random((2, tokens, width), torch.bfloat16)
+    x = random((tokens, width), torch.bfloat16)
+    queries = random((native_queries, width), torch.float32) * width**-0.5
+    weight = random((native_queries, width), torch.bfloat16)
+    mix = _CompactMix(x, torch.arange(tokens, device=device))
+    raw = mix(x, stack, None, queries, None).expand(3, -1, -1)
+    normalized = mix(x, stack, None, queries, SimpleNamespace(weight=weight, eps=1e-6))
+    weights = weight.expand(3, -1)
+    message = random(raw.shape, torch.float32)
+    gain = random((3, tokens, 2 * width), torch.float32)
+    tags = torch.arange(tokens, device=device) % 2
+    expected = torch.where(
+        tags.bool()[None, :, None], blend_rms_norm(raw, message, gain, weights, 1e-6), normalized
+    )
+    out = torch.empty_like(expected)
+    vecs = (2 if (width // 8) % 64 == 0 else 1) if native_queries == 1 else 3
+    _compact_blend[(3, tokens)](
+        raw,
+        message,
+        gain,
+        weights,
+        out,
+        tags,
+        raw.stride(0),
+        weights.stride(0),
+        tokens,
+        1e-6,
+        width,
+        triton.next_power_of_2(width),
+        vecs,
+        True,
+        num_warps=8,
+        enable_fp_fusion=False,
+    )
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def test_full_compact_result_retires_its_incoming_ordinary_frame(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.core.loop import LoopOp, LoopSpan
+    from vllm_rlt.models import inkling_plugin as ink
+    from vllm_rlt.worker.loop_state import LoopExecution
+
+    stack = torch.zeros(4, 2, 4, dtype=torch.bfloat16)
+    frame = ink._InklingState(stack, stack[0], stack[:1].float(), stack[1:2], 0, 0)
+    states = {}
+    spans = tuple(LoopSpan(str(i), 0, 1, i + 1, last_core=True) for i in range(2))
+    frame.store_rows(spans, states, copy=False, keep_frame=True)
+
+    def replay(variant, step, fn, output_stack, *args, **kwargs):
+        output_stack.fill_(11)
+        return torch.full((1, 2, 4), 7, dtype=stack.dtype), stack[:1].float()
+
+    step = LoopExecution(LoopOp.CORE, spans, states, {}, SimpleNamespace(run=replay))
+    step.ordered = spans
+    step.compact_decode = SimpleNamespace(plans=torch.empty(1, 3))
+    adapter = SimpleNamespace(model=SimpleNamespace(loop_core=range(1), block_size=1))
+    monkeypatch.setattr(ink, "async_tensor_h2d", lambda data, *, device: torch.as_tensor(data))
+    ink.execute_compact_core(adapter, step, torch.arange(2), None)
+    restored = ink.LoopInklingForConditionalGeneration._take_state(adapter, step)
+    assert restored.num_blocks == 1
+    assert restored.bank is None
+    assert restored.stack[:2].eq(11).all() and restored.inputs.eq(7).all()

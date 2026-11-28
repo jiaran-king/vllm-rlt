@@ -43,6 +43,62 @@ def depth_cache_view(caches):
 
 
 @triton.jit
+def _gather_decode_state(
+    Rows,
+    Stack,
+    Inputs,
+    Bank,
+    tokens: tl.constexpr,
+    hidden: tl.constexpr,
+    blocks: tl.constexpr,
+    queries: tl.constexpr,
+    tile: tl.constexpr,
+):
+    row, plane = tl.program_id(0), tl.program_id(1)
+    col = tl.program_id(2) * tile + tl.arange(0, tile)
+    tag = tl.load(Rows + row)
+    live = tag >= 0
+    deep = (tag & 1) != 0
+    dst = (plane * tokens + row) * hidden + col
+    scalar: tl.constexpr = Stack.dtype.element_ty
+    if plane < blocks:
+        stack_ptr = tl.load(Rows + tokens + row).to(tl.pointer_type(scalar))
+        stride = tl.load(Rows + 2 * tokens + row)
+        stack_values = tl.load(stack_ptr + plane * stride + col, live & (col < hidden), 0)
+        tl.store(Stack + dst, stack_values, col < hidden)
+    elif plane < blocks + queries:
+        input_ptr = tl.load(Rows + 3 * tokens + row)
+        stride = tl.load(Rows + 4 * tokens + row)
+        offset = (plane - blocks) * stride + col
+        # A later pass has raw fp32 destinations. The first pass gets the
+        # native normalized BF16 inputs saved by PRELUDE.
+        if deep:
+            input_values = tl.load(
+                input_ptr.to(tl.pointer_type(tl.float32)) + offset, col < hidden, 0
+            )
+        else:
+            input_values = tl.load(
+                input_ptr.to(tl.pointer_type(scalar)) + offset, live & (col < hidden), 0
+            ).to(tl.float32)
+        tl.store(Inputs + dst - blocks * tokens * hidden, input_values, col < hidden)
+    else:
+        bank_ptr = tl.load(Rows + 5 * tokens + row).to(tl.pointer_type(scalar))
+        stride = tl.load(Rows + 6 * tokens + row)
+        offset = (plane - blocks - queries) * stride + col
+        bank_values = tl.load(bank_ptr + offset, deep & (col < hidden), 0)
+        tl.store(Bank + dst - (blocks + queries) * tokens * hidden, bank_values, col < hidden)
+
+
+def gather_decode_state(rows, stack, inputs, bank, live_blocks):
+    tokens, hidden = stack.shape[1:]
+    tile = 512
+    planes = live_blocks + inputs.size(0) + bank.size(0)
+    _gather_decode_state[(tokens, planes, triton.cdiv(hidden, tile))](
+        rows, stack, inputs, bank, tokens, hidden, live_blocks, inputs.size(0), tile
+    )
+
+
+@triton.jit
 def _route_decode_pages(
     Tags,
     Lengths,

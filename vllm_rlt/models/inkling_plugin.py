@@ -36,6 +36,8 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.models.inkling_compact_blend import compact_blend
+from vllm_rlt.models.inkling_compact_decode import gather_decode_state
 from vllm_rlt.models.inkling_core_routes import prepare_routes, route_live_rows
 from vllm_rlt.models.inkling_mixed_core import (
     _attention_metadata,
@@ -849,8 +851,9 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
     """Run shared weights over the bucket. Attention resolves the live slices."""
     if kv is not None:
         kv.route(rows)
-    mask = rows.bitwise_and(1).bool().view(1, -1, 1)
-    mix = _CompactMix(stack[blocks], positions)
+    else:
+        mask = rows.bitwise_and(1).bool().view(1, -1, 1)
+        mix = _CompactMix(stack[blocks], positions)
     for i in model.loop_core:
         layer = model.layers[i]
         partial = stack[blocks]
@@ -866,8 +869,21 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
         norm = layer.attn_norm
         weights = norm.weight.expand(3, -1) if layer.is_local else norm.weight
         dests = inputs.expand(3, -1, -1)
-        blended = layer.blend(slice(0, 3), dests, messages[:3], weights, norm.eps)
-        xq, xk, xv = torch.where(mask, blended, dests.to(blended.dtype)).unbind()
+        if kv is None:
+            blended = layer.blend(slice(0, 3), dests, messages[:3], weights, norm.eps)
+            attn_inputs = torch.where(mask, blended, dests.to(blended.dtype))
+        else:
+            attn_inputs = compact_blend(
+                layer,
+                slice(0, 3),
+                dests,
+                messages[:3],
+                weights,
+                norm.eps,
+                rows,
+                normalize=i != model.loop_core.start,
+            )
+        xq, xk, xv = attn_inputs.unbind()
         attn = layer.attn
         q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
         output = torch.zeros_like(gate, dtype=q.dtype)
@@ -897,15 +913,19 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
             binding = bindings[i - model.loop_core.start]
             attn_out = _compact_conv(layer.attn_sconv, owner, projected, positions, rows, binding)
             mixed = mix(attn_out, stack[:blocks], last, query, None)
+            normalized = mix(attn_out, stack[:blocks], last, query, norm)
+            blended = layer.blend(slice(3, 4), mixed, messages[3:], norm.weight, norm.eps)
+            mlp_inputs = torch.where(mask, blended, normalized)
         else:
             owner = kv.attention[i].conv_states[0]
             attn_out = torch.empty_like(partial)
             mixed = layer.attn_sconv.conv_mix(
                 projected, positions, attn_out, stack[:blocks], last, query, None, owner=owner
             )
-        normalized = mix(attn_out, stack[:blocks], last, query, norm)
-        blended = layer.blend(slice(3, 4), mixed, messages[3:], norm.weight, norm.eps)
-        mlp_out = layer.mlp(torch.where(mask, blended, normalized)[0])
+            mlp_inputs = compact_blend(
+                layer, slice(3, 4), mixed, messages[3:], norm.weight, norm.eps, rows, normalize=True
+            )
+        mlp_out = layer.mlp(mlp_inputs[0])
         following = i + 1
         query = model.attn_res.attn_queries[following - 1]
         norm = model.layers[following].attn_norm
@@ -919,6 +939,7 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
             if final:
                 return normalized
             raw = mix(stack[blocks], stack[:blocks], None, query, None)
+            inputs = torch.where(mask, raw, normalized)
         else:
             raw = layer.mlp_sconv.conv_mix(
                 mlp_out,
@@ -934,15 +955,105 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
             )
             if final:
                 return raw
-            normalized = mix(stack[blocks], stack[:blocks], None, query, norm)
-        inputs = torch.where(mask, raw, normalized)
+            inputs = raw
     raise AssertionError("empty Inkling core")
+
+
+def _full_compact_core(adapter, step, positions, tau):
+    model = adapter.model
+    kv = step.compact_decode
+    tokens = positions.numel()
+    sources = [step.state[s.request_id].pop(s.token_start) for s in step.ordered]
+    first = sources[0]
+    blocks = first.num_blocks
+    completed = blocks + sum(i % model.block_size == 0 for i in model.loop_core)
+    queries = first.inputs.size(0)
+    hidden = first.stack.size(2)
+    # These per-request owners stay live until the gather has been enqueued
+    # on the runner stream. The graph owns only the fixed-shape descriptor.
+    descriptors = np.zeros((7, tokens), dtype=np.int64)
+    descriptors[0].fill(-2)
+    row = 0
+    for (depth, _), spans in groupby(step.ordered, attrgetter("depth", "last_core")):
+        count = sum(1 for _ in spans)
+        tag = 2 * (count * kv.plans.size(1) + depth)
+        for state in sources[row : row + count]:
+            bank = state.bank
+            descriptors[:, row] = (
+                tag + (bank is not None),
+                state.stack.data_ptr(),
+                state.stack.stride(0),
+                state.inputs.data_ptr(),
+                state.inputs.stride(0),
+                bank.data_ptr() if bank is not None else 0,
+                bank.stride(0) if bank is not None else 0,
+            )
+            row += 1
+    rows = async_tensor_h2d(descriptors, device=positions.device)
+    stack = first.stack.new_empty((first.stack.size(0), tokens, hidden))
+
+    def compute(stack, _inputs, _bank, positions, tau, rows):
+        inputs = stack.new_empty((queries, tokens, hidden), dtype=torch.float32)
+        bank = stack.new_empty((completed - blocks, tokens, hidden))
+        gather_decode_state(rows, stack, inputs, bank, blocks + 1)
+        # A continuing token restarts from its prelude, whose raw mix is the
+        # same for all later passes. Compute it before overwriting the stack.
+        restart = attn_res(
+            stack[:blocks],
+            stack[blocks],
+            None,
+            model.attn_res.attn_queries[model.loop_core.start - 1],
+            None,
+            0.0,
+            True,
+        )
+        with _attention_metadata(kv.metadata(tokens)):
+            output = _compact_layers(
+                model, blocks, stack, inputs, bank, positions, tau, rows[0], None, kv
+            )
+        return output, restart
+
+    terminal, restart = step.graphs.run(
+        ("compact_full", blocks),
+        step,
+        compute,
+        stack,
+        None,
+        None,
+        positions,
+        tau,
+        rows,
+        stack_input_blocks=0,
+        stack_output_blocks=completed + 1,
+    )
+    # The graph's return tensors are borrowed until its next replay. The
+    # copied stack already owns the new message bank for every continuing row.
+    if any(s.last_core for s in step.ordered):
+        terminal = terminal.clone()
+    if any(not s.last_core and state.bank is None for s, state in zip(step.ordered, sources)):
+        restart = restart.clone()
+    for i, (span, state) in enumerate(zip(step.ordered, sources, strict=True)):
+        # Rejoining this cohort must consume its compact result. Its earlier
+        # homogeneous frame still describes the preceding pass.
+        state.frame = None
+        if span.last_core:
+            state.stack = stack[:, i : i + 1]
+            state.num_blocks = completed
+            state.inputs = terminal[:, i : i + 1]
+            state.bank = None
+        else:
+            if state.bank is None:
+                state.inputs = restart[:, i : i + 1]
+            state.bank = stack[blocks + 1 : completed + 1, i : i + 1]
+        step.state[span.request_id][span.token_start] = state
+    return stack[completed]
 
 
 def execute_compact_core(adapter, step, positions, tau):
     graphs = step.graphs
-    kv = step.compact_decode
-    if kv is None and (graphs is None or not graphs.can_run_compact(positions.numel())):
+    if step.compact_decode is not None:
+        return _full_compact_core(adapter, step, positions, tau)
+    if graphs is None or not graphs.can_run_compact(positions.numel()):
         return _eager_compact_core(adapter, step, positions, tau)
 
     groups, states = [], []
@@ -950,7 +1061,7 @@ def execute_compact_core(adapter, step, positions, tau):
     for index, ((depth, terminal), spans) in enumerate(
         groupby(step.ordered, attrgetter("depth", "last_core"))
     ):
-        metadata = None if kv is not None else step.core_group_metadata[index]
+        metadata = step.core_group_metadata[index]
         spans = tuple(spans)
         state = _InklingState.concatenate(
             [step.state[span.request_id].pop(span.token_start) for span in spans]
@@ -972,32 +1083,22 @@ def execute_compact_core(adapter, step, positions, tau):
     bank = stack.new_zeros((completed - blocks, tokens, stack.size(2)))
     row_groups = np.full(tokens, -2, dtype=np.int32)
     for index, (state, rows, _, _) in enumerate(states):
-        selector = (
-            (rows.stop - rows.start) * kv.plans.size(1) + groups[index][0]
-            if kv is not None
-            else index
-        )
-        row_groups[rows] = 2 * selector + (state.bank is not None)
+        row_groups[rows] = 2 * index + (state.bank is not None)
         stack[: blocks + 1, rows].copy_(state.stack[: blocks + 1])
         inputs[:, rows].copy_(state.inputs)
         if state.bank is not None:
             bank[:, rows].copy_(state.bank)
 
     tags = async_tensor_h2d(row_groups, device=stack.device)
-    bindings = None if kv is not None else _compact_conv_bindings(model, groups, stack.device)
+    bindings = _compact_conv_bindings(model, groups, stack.device)
 
     def compute(stack, inputs, bank, positions, tau, tags, bindings):
-        if kv is not None:
-            with _attention_metadata(kv.metadata(tags.numel())):
-                return _compact_layers(
-                    model, blocks, stack, inputs, bank, positions, tau, tags, bindings, kv
-                )
         return _compact_layers(model, blocks, stack, inputs, bank, positions, tau, tags, bindings)
 
     handle = _compact_groups.set(groups)
     try:
         output = graphs.run(
-            ("compact_full" if kv is not None else "compact_core", blocks),
+            ("compact_core", blocks),
             step,
             compute,
             stack,

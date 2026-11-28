@@ -291,7 +291,7 @@ class _GraphEntry:
 
     def stage_inputs(self, inputs):
         copies = []
-        if self.inputs[0] is not inputs[0]:
+        if self.stack_input_blocks and self.inputs[0] is not inputs[0]:
             blocks = self.stack_input_blocks
             copies.append((self.inputs[0][:blocks], inputs[0][:blocks]))
         for index, (buffer, source) in enumerate(zip(self.inputs[1:], inputs[1:], strict=True), 1):
