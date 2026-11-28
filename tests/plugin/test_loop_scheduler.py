@@ -737,8 +737,9 @@ def test_coalescing_single_request_never_waits(scheduler_factory, async_scheduli
     )
 
 
-def test_coalesced_decode_admits_and_finishes_chunked_prefill(scheduler_factory):
-    scheduler = scheduler_factory(coalesce=True, long_prefill_token_threshold=6)
+@pytest.mark.parametrize("compact", (False, True))
+def test_coalesced_decode_admits_and_finishes_chunked_prefill(scheduler_factory, compact):
+    scheduler = scheduler_factory(coalesce=True, compact=compact, long_prefill_token_threshold=6)
     decodes = [request(str(i), d, max_tokens=12) for i, d in enumerate((1, 2, 3))]
     for req in decodes:
         scheduler.add_request(req)
@@ -753,6 +754,8 @@ def test_coalesced_decode_admits_and_finishes_chunked_prefill(scheduler_factory)
         if plan.op is LoopOp.PRELUDE and "late" in plan.num_scheduled_tokens:
             chunks.append(plan.num_scheduled_tokens["late"])
             mixed |= any(not span.prefill for span in plan.spans)
+        if plan.op is LoopOp.CORE and any(span.prefill for span in plan.spans):
+            assert len({span.depth for span in plan.spans}) == 1
         complete(scheduler, plan)
         if prompt.is_finished():
             break

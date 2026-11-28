@@ -107,9 +107,9 @@ class LoopScheduler(SchedulerInterface):
         ):
             raise ValueError("rlt_coalesce_boundaries requires ordinary split Inkling scheduling")
         self._coalesce_mixed = options.mixed_core and options.compact_mixed_core
-        # Homogeneous CORE also pays a separate weight read to advance a lapping
-        # cohort. Mixed CORE can advance it alongside other depths.
-        self._split_interval = self.layout.num_loops * (1 if self._coalesce_mixed else 2)
+        # A released cohort can share its first CORE with the older token.
+        # Different exit depths in that cohort can still leave a short CORE tail.
+        self._split_interval = 2 * self.layout.num_loops
         self._boundary_since: dict[LoopOp, int] = {}
         self._full_codas = 0
         if self.decode_pipeline and (
@@ -381,6 +381,12 @@ class LoopScheduler(SchedulerInterface):
         op = default_op or (prelude if waiting else None)
         if self.coalesce_boundaries:
             op, first, depth = self._coalesced_op(ready, reserve, running, op)
+            if op is LoopOp.CORE and depth is None:
+                # Keep chunked prompts on the wide, homogeneous prefill graph.
+                # Ordinary decode cohorts can share a FULL graph across depths.
+                prompt = next((w for _, w in ready if w.prefill and w.next_op is op), None)
+                if prompt is not None:
+                    depth = first[1].next_depth if first is not None else prompt.next_depth
         elif ready:
             first = self._choose_first_span(ready)
             if first is not None:
@@ -508,9 +514,15 @@ class LoopScheduler(SchedulerInterface):
         due = min(self._boundary_since, key=self._boundary_since.get, default=None)
         if due is not None and self._schedule_step - self._boundary_since[due] >= 2 * limit + 2:
             return due, None, None
+        interval = self._split_interval
+        if (
+            self._coalesce_mixed
+            and codas
+            and all(work.depth_limit == codas[0][1].depth_limit for _, work in codas)
+        ):
+            interval = self.layout.num_loops
         if codas and (
-            len(codas) >= capacity
-            or (len(codas) * 2 >= capacity and self._full_codas >= self._split_interval)
+            len(codas) >= capacity or (len(codas) * 2 >= capacity and self._full_codas >= interval)
         ):
             if len(codas) >= capacity:
                 self._full_codas = min(self._split_interval, self._full_codas + 1)
@@ -532,7 +544,7 @@ class LoopScheduler(SchedulerInterface):
         selected_depth = None
         budget = self.max_num_scheduled_tokens
         ready = self._ready_reserved_spans()
-        align_core_depth = self.finish_decode_token and any(
+        align_core_depth = (self.finish_decode_token or self.coalesce_boundaries) and any(
             work.prefill and work.next_op is LoopOp.CORE for _, work in ready
         )
         first = self._choose_first_span(ready)
