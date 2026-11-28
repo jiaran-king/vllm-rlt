@@ -505,7 +505,8 @@ class LoopScheduler(SchedulerInterface):
         # A partial boundary pair pays the same fixed weight read as a CORE
         # pass. Earn early releases with full boundary batches, then refill
         # the released cohort before its next CORE.
-        capacity = min(running, self.max_num_seqs, self.max_num_scheduled_tokens)
+        forward_capacity = min(self.max_num_seqs, self.max_num_scheduled_tokens)
+        capacity = min(running, forward_capacity)
         limit = self.layout.num_loops
         sizes = {coda: len(codas), prelude: len(reserve)}
         for op, count in sizes.items():
@@ -521,7 +522,9 @@ class LoopScheduler(SchedulerInterface):
             n = len(codas)
             common_exit = all(work.depth_limit == codas[0][1].depth_limit for _, work in codas)
             interval = limit if common_exit else (2 * limit * capacity + n - 1) // n
-            if cores and 2 * n >= capacity and n < capacity:
+            # With more than half the slots free, new arrivals already have room.
+            # Keep the low-occupancy boundary cadence for their first tokens.
+            if cores and 2 * capacity >= forward_capacity and n < capacity <= 2 * n:
                 # More requests may be admitted than one forward can hold.
                 # Price only the rows that could join this physical batch.
                 refill_cores = cores[: capacity - n] if len(cores) > capacity - n else cores
@@ -548,7 +551,9 @@ class LoopScheduler(SchedulerInterface):
                             remaining = sum(
                                 work.depth_limit - work.next_depth for _, work in refill_cores
                             )
-                            interval = (capacity + remaining - 1) // remaining
+                            # A cost-neutral split must also repay both boundary
+                            # dispatches over a full recurrent token horizon.
+                            interval = max(limit, (capacity + remaining - 1) // remaining)
                 elif not common_exit and savings > 0:
                     interval = min(
                         self._split_interval, (interval * depths + savings - 1) // savings

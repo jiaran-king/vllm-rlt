@@ -860,11 +860,21 @@ def test_underfilled_boundary_flushes_at_deadline_with_productive_core(scheduler
 
 
 @pytest.mark.parametrize(
-    ("exits", "next_core", "credits"),
-    [((1, 2), 2, 18), ((2, 2), 2, 3), ((1, 1), 1, 1), ((1, 1), 2, 3), ((1, 2, 2), 2, 0)],
+    ("forward_capacity", "exits", "next_core", "credits"),
+    [
+        (4, (1, 2), 2, 18),
+        (4, (2, 2), 2, 3),
+        (4, (1, 1), 1, 3),
+        (4, (1, 1), 2, 3),
+        (4, (1, 2, 2), 2, 0),
+        (16, (1, 2), 2, 12),
+    ],
 )
-def test_partial_decode_boundary_prices_released_rows(scheduler_factory, exits, next_core, credits):
+def test_partial_decode_boundary_prices_released_rows(
+    scheduler_factory, forward_capacity, exits, next_core, credits
+):
     scheduler = scheduler_factory(coalesce=True, compact=True)
+    scheduler.max_num_seqs = forward_capacity
     ready = []
     for i in range(4):
         boundary = i < len(exits)
