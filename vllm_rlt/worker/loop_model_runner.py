@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.workspace import lock_workspace
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import LoopRuntimeConfig, effective_compact_mixed_core
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
@@ -125,7 +125,7 @@ class LoopModelRunner(GPUModelRunner):
         self._trace_steps = options.trace_steps
         self._wavefront_prefill = options.wavefront_prefill
         self._mixed_core = options.mixed_core
-        self._compact_mixed_core = options.compact_mixed_core
+        self._compact_mixed_core = effective_compact_mixed_core(vllm_config, options)
         self._compact_decode_kv = None
         self._packed_prefill = options.packed_prefill
         self._decode_pipeline = options.decode_pipeline
@@ -612,12 +612,8 @@ class LoopModelRunner(GPUModelRunner):
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         compact_core = (
             op is LoopOp.CORE
-            and self._mixed_core
             and self._compact_mixed_core
             and getattr(self.model, "rlt_partition_core_variants", False)
-            and self.vllm_config.kv_transfer_config is None
-            and self.vllm_config.lora_config is None
-            and not self._decode_state_slots
             and self.fast_prefill is None
             and not scheduler_output.scheduled_spec_decode_tokens
             and self._can_reuse_inputs(scheduler_output.spans)

@@ -1,8 +1,8 @@
 """Map explicit RLT launch flags to the vLLM engine configuration."""
 
-from argparse import ArgumentParser, BooleanOptionalAction, Namespace
+from argparse import Action, ArgumentError, ArgumentParser, BooleanOptionalAction, Namespace
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import BOUNDARY_POLICIES, LoopRuntimeConfig
 
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
@@ -17,14 +17,39 @@ _BOOL_OPTIONS = {
     "decode-state-slots": "Keep Inkling decode state in GPU buffers indexed by MRv2 request slot.",
     "batch-decode-coda": "Allow one ready terminal CORE before sampling a decode batch.",
     "finish-decode-token": "Finish ready CORE work before starting the next decode token.",
+    "coalesce-boundaries": "Coalesce partial decode boundaries and prioritize prompt admission.",
     "silu-and-mul": "Use the compiled RLT SiLU-and-Mul kernel in Ouro.",
 }
+
+
+class _BoundaryPolicyAction(Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        previous = getattr(namespace, self.dest, None)
+        if previous is not None and previous != values:
+            raise ArgumentError(self, f"{previous!r} conflicts with {values!r}")
+        setattr(namespace, self.dest, values)
 
 
 def add_runtime_args(parser: ArgumentParser) -> None:
     group = parser.add_argument_group("RLT")
     for option, help_text in _BOOL_OPTIONS.items():
-        group.add_argument(f"--rlt-{option}", action=BooleanOptionalAction, help=help_text)
+        if option in ("finish-decode-token", "coalesce-boundaries"):
+            flags = group.add_mutually_exclusive_group()
+            flags.add_argument(f"--rlt-{option}", action="store_true", default=None, help=help_text)
+            flags.add_argument(
+                f"--no-rlt-{option}",
+                dest="rlt_" + option.replace("-", "_"),
+                action="store_false",
+                default=None,
+            )
+        else:
+            group.add_argument(f"--rlt-{option}", action=BooleanOptionalAction, help=help_text)
+    group.add_argument(
+        "--rlt-boundary-policy",
+        action=_BoundaryPolicyAction,
+        choices=BOUNDARY_POLICIES,
+        help="Decode boundary scheduling. Auto follows the legacy flags and defaults to free.",
+    )
     group.add_argument(
         "--rlt-prefill-chunk-size", type=int, help="Maximum prompt tokens in a wavefront chunk."
     )
@@ -32,7 +57,7 @@ def add_runtime_args(parser: ArgumentParser) -> None:
 
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
-    for flag in (*_BOOL_OPTIONS, "prefill-chunk-size"):
+    for flag in (*_BOOL_OPTIONS, "prefill-chunk-size", "boundary-policy"):
         key = "rlt_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:

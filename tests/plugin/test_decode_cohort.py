@@ -211,7 +211,7 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
     assert batches[2].seq_lens_cpu_upper_bound.tolist() == expected[2][2]
     assert refreshes == [(five, list(range(299, 304)))]
     assert gathers == [five, six, five, six, five]
-    assert len(builds) == 4
+    assert [ids[0] for ids in builds] == ["a-0", "b-0", "c-0", "d-0"]
     # Keep both regressions visible even when an earlier transition fails.
     errors = [
         (i + 1, field, got, want)

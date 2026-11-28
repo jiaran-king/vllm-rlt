@@ -22,7 +22,7 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.request import RequestStatus
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import LoopRuntimeConfig, effective_compact_mixed_core
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.core.request import LoopRequest
@@ -103,15 +103,15 @@ class LoopScheduler(SchedulerInterface):
         )
         self.batch_decode_coda = options.batch_decode_coda and ordinary_tokens
         self.finish_decode_token = (
-            options.finish_decode_token and ordinary_tokens and self.layout.has_coda
+            options.boundary_policy == "lockstep" and ordinary_tokens and self.layout.has_coda
         )
         self._ordinary = ordinary_tokens and self.layout.has_prelude and self.layout.has_coda
-        self.coalesce_boundaries = options.coalesce_boundaries
+        self.coalesce_boundaries = options.boundary_policy == "coalesced"
         if self.coalesce_boundaries and (
             not self._ordinary or self.finish_decode_token or self.batch_decode_coda
         ):
             raise ValueError("rlt_coalesce_boundaries requires ordinary split Inkling scheduling")
-        self._coalesce_mixed = options.mixed_core and options.compact_mixed_core
+        self._coalesce_mixed = effective_compact_mixed_core(vllm_config, options)
         if self.coalesce_boundaries and self._coalesce_mixed:
             text = vllm_config.model_config.hf_text_config
             self._core_layers = text.loop_config["core_end"] - text.loop_config["core_start"]

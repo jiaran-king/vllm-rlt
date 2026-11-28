@@ -33,6 +33,7 @@ def scheduler_factory():
         max_model_len=64,
         max_num_seqs=4,
         token_budget=16,
+        decode_state_slots=False,
         core_layers=12,
         capture_sizes=(),
     ):
@@ -51,7 +52,17 @@ def scheduler_factory():
                 max_cudagraph_capture_size=max(capture_sizes, default=0),
                 max_decode_cudagraph_capture_tokens=4,
             ),
-            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+                use_ubatching=False,
+            ),
+            speculative_config=None,
+            kv_transfer_config=None,
+            lora_config=None,
             scheduler_config=SimpleNamespace(
                 max_num_seqs=max_num_seqs,
                 max_num_batched_tokens=token_budget,
@@ -59,7 +70,9 @@ def scheduler_factory():
                 long_prefill_token_threshold=long_prefill_token_threshold,
             ),
             model_config=SimpleNamespace(hf_text_config=text, max_model_len=max_model_len),
-            cache_config=SimpleNamespace(enable_prefix_caching=prefix),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=prefix, kv_sharing_fast_prefill=False
+            ),
             additional_config={
                 "rlt_wavefront_prefill": wavefront,
                 "rlt_prefill_chunk_size": 4,
@@ -69,6 +82,7 @@ def scheduler_factory():
                 "rlt_batch_decode_coda": batch_decode_coda,
                 "rlt_finish_decode_token": finish_decode_token,
                 "rlt_coalesce_boundaries": coalesce,
+                "rlt_decode_state_slots": decode_state_slots,
                 "rlt_mixed_core": compact,
                 "rlt_compact_mixed_core": compact,
             },
@@ -1207,6 +1221,12 @@ def test_partial_boundary_waits_one_core_to_include_short_exits(scheduler_factor
 
     assert choose(1) is LoopOp.CORE
     assert choose(2) is LoopOp.CODA
+
+
+def test_state_slots_price_coalescing_as_homogeneous(scheduler_factory):
+    scheduler = scheduler_factory(coalesce=True, compact=True, decode_state_slots=True)
+    assert not scheduler._coalesce_mixed
+    assert scheduler._split_interval == 2 * scheduler.layout.num_loops
 
 
 def test_coalescing_rejects_conflicting_token_policies(scheduler_factory):
