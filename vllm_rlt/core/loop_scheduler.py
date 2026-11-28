@@ -107,9 +107,9 @@ class LoopScheduler(SchedulerInterface):
         ):
             raise ValueError("rlt_coalesce_boundaries requires ordinary split Inkling scheduling")
         self._coalesce_mixed = options.mixed_core and options.compact_mixed_core
-        # A released cohort can share its first CORE with the older token.
-        # Different exit depths in that cohort can still leave a short CORE tail.
-        self._split_interval = 2 * self.layout.num_loops
+        # A half-full mixed-exit boundary needs the most full CODAs to pay
+        # for its extra boundary pair and short CORE tail.
+        self._split_interval = (4 if self._coalesce_mixed else 2) * self.layout.num_loops
         self._boundary_since: dict[LoopOp, int] = {}
         self._full_codas = 0
         if self.decode_pipeline and (
@@ -515,12 +515,14 @@ class LoopScheduler(SchedulerInterface):
         if due is not None and self._schedule_step - self._boundary_since[due] >= 2 * limit + 2:
             return due, None, None
         interval = self._split_interval
-        if (
-            self._coalesce_mixed
-            and codas
-            and all(work.depth_limit == codas[0][1].depth_limit for _, work in codas)
-        ):
-            interval = self.layout.num_loops
+        if self._coalesce_mixed and codas:
+            if all(work.depth_limit == codas[0][1].depth_limit for _, work in codas):
+                interval = limit
+            else:
+                # Amortize the two partial boundaries over the released rows.
+                # At half occupancy this costs four loop intervals, at full two.
+                n = len(codas)
+                interval = (2 * limit * capacity + n - 1) // n
         if codas and (
             len(codas) >= capacity or (len(codas) * 2 >= capacity and self._full_codas >= interval)
         ):
