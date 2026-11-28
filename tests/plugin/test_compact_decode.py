@@ -99,13 +99,17 @@ def test_page_routing_graph_replays_overlaid_groups_dirty_rows_and_padding():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("local", [True, False])
-def test_hopper_decode_keeps_subgroup_split_rounding(local):
+@pytest.mark.parametrize(
+    ("counts", "tokens", "minimum"),
+    [((2, 12, 17), 32, 1), ((8, 8, 15), 32, 8), ((16, 16, 31), 64, 16)],
+)
+def test_hopper_decode_keeps_subgroup_split_rounding(local, counts, tokens, minimum):
     from copy import copy
     from dataclasses import replace
 
     from vllm.models.inkling2.nvidia.attention import Inkling2Attention, Inkling2AttentionMetadata
 
-    from vllm_rlt.models.inkling_sm90_decode import bind_cohort_attention
+    from vllm_rlt.models.inkling_sm90_decode import bind_cohort_attention, cohort_floor
 
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Hopper relative attention")
@@ -120,8 +124,6 @@ def test_hopper_decode_keeps_subgroup_split_rounding(local):
     attn.num_heads, attn.num_kv_heads, attn.head_dim = 16, 8, 128
     attn.is_local, attn.rel_extent, attn.sliding_window = local, 512, 512
     attn.fp8_kv, attn.scaling = False, 128**-0.5
-    counts = (2, 12, 17)
-    tokens = 32
     cache = random((65, 8, 64, 256))
     table = torch.randint(
         1, 65, (tokens, 33), dtype=torch.int32, device=device, generator=generator
@@ -164,13 +166,18 @@ def test_hopper_decode_keeps_subgroup_split_rounding(local):
     view = copy(attn)
     bind_cohort_attention(view, attn, cohorts)
     out = torch.zeros_like(ref)
-    view._decode_attention(md, cache, q, rel, gate, sinks, out, 1, tokens)
+    handle = cohort_floor.set(minimum)
+    try:
+        view._decode_attention(md, cache, q, rel, gate, sinks, out, 1, tokens)
+    finally:
+        cohort_floor.reset(handle)
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(("width", "native_queries"), [(2304, 1), (2304, 3), (4608, 1), (4608, 3)])
-def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries):
+@pytest.mark.parametrize("shallow_prefix", [0, 16])
+def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries, shallow_prefix):
     pytest.importorskip("vllm")
     from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm
     from vllm.triton_utils import triton
@@ -198,6 +205,7 @@ def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries
     message = random(raw.shape, torch.float32)
     gain = random((3, tokens, 2 * width), torch.float32)
     tags = torch.arange(tokens, device=device) % 2
+    tags[:shallow_prefix] = 0
     expected = torch.where(
         tags.bool()[None, :, None], blend_rms_norm(raw, message, gain, weights, 1e-6), normalized
     )
@@ -205,8 +213,8 @@ def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries
     vecs = (2 if (width // 8) % 64 == 0 else 1) if native_queries == 1 else 3
     _compact_blend[(3, tokens)](
         raw,
-        message,
-        gain,
+        message[:, shallow_prefix:].contiguous(),
+        gain[:, shallow_prefix:].contiguous(),
         weights,
         out,
         tags,
@@ -218,6 +226,7 @@ def test_compact_blend_matches_native_mix_and_message_rows(width, native_queries
         triton.next_power_of_2(width),
         vecs,
         True,
+        shallow_prefix,
         num_warps=8,
         enable_fp_fusion=False,
     )

@@ -45,11 +45,25 @@ def _compact_blend(
     BLOCK: tl.constexpr,
     VECS: tl.constexpr,
     NORMALIZE: tl.constexpr,
+    SHALLOW_PREFIX: tl.constexpr = 0,
 ):
     stream, row = tl.program_id(0), tl.program_id(1)
     if tl.load(Tags + row) & 1:
+        # The native kernel indexes every operand with the full grid row.
+        # Controller intermediates omit the guaranteed first-pass prefix.
+        shift = (stream + 1) * SHALLOW_PREFIX * D
         _blend_rms_norm_kernel(
-            Dest, Message, GainForget, NormW, Out, stride_dest, stride_w, tokens, eps, D, BLOCK
+            Dest,
+            Message - shift,
+            GainForget - 2 * shift,
+            NormW,
+            Out,
+            stride_dest,
+            stride_w,
+            tokens,
+            eps,
+            D,
+            BLOCK,
         )
     else:
         raw = Dest + stream * stride_dest + row * D
@@ -62,15 +76,15 @@ def _compact_blend(
         tl.store(Out + (stream * tokens + row) * D + col, value, col < D)
 
 
-def compact_blend(layer, streams, dest, message, weights, eps, rows, *, normalize):
+def compact_blend(layer, streams, dest, message, weights, eps, rows, *, normalize, shallow_prefix):
     # Keep the two BF16 GEMMs and the deep-row blend exactly as in layer.blend.
-    pair = pair_rms_norm(dest, message)
+    pair = pair_rms_norm(dest[:, shallow_prefix:], message)
     hidden = torch.bmm(pair, layer.controller_down[streams].transpose(1, 2))
     gain_forget = torch.bmm(
         hidden, layer.controller_gain_forget[streams].transpose(1, 2), out_dtype=torch.float32
     )
-    s, tokens, d = message.shape
-    output = torch.empty_like(message, dtype=torch.bfloat16)
+    s, tokens, d = dest.shape
+    output = message.new_empty((s, tokens, d), dtype=torch.bfloat16)
     # Local attention broadcasts a single native mix over its three streams.
     one_query = s == 1 or dest.stride(0) == 0
     vecs = (2 if (d // 8) % 64 == 0 else 1) if one_query else 3
@@ -89,6 +103,7 @@ def compact_blend(layer, streams, dest, message, weights, eps, rows, *, normaliz
         triton.next_power_of_2(d),
         vecs,
         normalize,
+        shallow_prefix,
         num_warps=8,
         enable_fp_fusion=False,
     )

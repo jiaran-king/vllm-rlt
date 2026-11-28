@@ -58,6 +58,7 @@ class LoopExecution:
     merged_core: bool = field(init=False, default=False)
     compact_core: bool = field(init=False, default=False)
     compact_decode: CompactDecodeKV | None = field(init=False, default=None)
+    compact_cohort_floor: int | None = field(init=False, default=None)
     core_group_metadata: tuple[dict[str, object], ...] = field(init=False, default=())
     decode_slot_capacity: int = field(init=False, default=0)
     ordered: tuple[LoopSpan, ...] = field(init=False, default=())

@@ -1,5 +1,6 @@
 """Preserve Inkling's per-cohort softmax reductions in one Hopper attention grid."""
 
+from contextvars import ContextVar
 from functools import partial
 
 import torch
@@ -15,6 +16,18 @@ from vllm.models.inkling2.nvidia.ops.attention_sm90 import (
     _rel_attention_kernel,
 )
 from vllm.triton_utils import tl, triton
+
+# Only consulted while constructing a compact attention grid. Captured kernels
+# still choose each real row's native split and reduction style on device.
+cohort_floor = ContextVar("rlt_compact_cohort_floor", default=1)
+
+
+def balanced_cohort_floor(tokens, depths):
+    # There are at most two exit variants per depth. Bucket a reasonably
+    # occupied cohort separately from the general (including singleton) case.
+    # Reserve a full 16-row MMA tile for each half of the controller GEMM.
+    return triton.next_power_of_2(triton.cdiv(tokens, 2 * depths)) if tokens >= 32 else 1
+
 
 _GATED = tl.constexpr(MODE_GATED)
 _OUT_LSE = tl.constexpr(MODE_OUT_LSE)
@@ -186,7 +199,9 @@ def _decode(attn, cohorts, plans, modes, md, cache, q, rel, gate, sinks, out, _s
     k, v = attn._split_kv_cache(cache)
     heads, dim = q.shape[1:]
     group = heads // k.size(2)
-    choices = tuple(sorted(set(n for n in modes[:tokens] if n > 1)))
+    minimum = cohort_floor.get()
+    allowed = modes[minimum - 1 : tokens]
+    choices = tuple(sorted(set(n for n in allowed if n > 1)))
     max_splits = max(choices, default=1)
     part = q.new_empty((max_splits, tokens, heads, dim), dtype=torch.float32)
     lse = q.new_empty((max_splits, tokens, heads), dtype=torch.float32)
@@ -233,12 +248,12 @@ def _decode(attn, cohorts, plans, modes, md, cache, q, rel, gate, sinks, out, _s
     # The native reduction tree depends on its CTA width and warp count.
     # Preserve both even when two subgroup sizes choose the same split count.
     styles = {}
-    for count, splits in enumerate(modes[:tokens], 1):
+    for count, splits in enumerate(allowed, minimum):
         if splits > 1:
             small = count * heads < 512
             style = (small, 32 if small else dim, 4 if small else 1 + (splits > 32))
             styles.setdefault(style, set()).add(splits)
-    unsplit = 0 in modes[:tokens]
+    unsplit = 0 in allowed
     if unsplit and not styles:
         styles[(False, dim, 4)] = set()
     for (small, block_d, warps), split_counts in styles.items():

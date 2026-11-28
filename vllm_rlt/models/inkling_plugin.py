@@ -46,6 +46,7 @@ from vllm_rlt.models.inkling_mixed_core import (
 from vllm_rlt.models.inkling_mixed_core import (
     execute_compact_core as _eager_compact_core,
 )
+from vllm_rlt.models.inkling_sm90_decode import balanced_cohort_floor, cohort_floor
 from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
 _coda_tail_padding = ContextVar("rlt_coda_tail_padding", default=None)
@@ -847,7 +848,9 @@ class _CompactMix:
         return output
 
 
-def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bindings, kv=None):
+def _compact_layers(
+    model, blocks, stack, inputs, bank, positions, tau, rows, bindings, kv=None, shallow_prefix=0
+):
     """Run shared weights over the bucket. Attention resolves the live slices."""
     if kv is not None:
         kv.route(rows)
@@ -858,8 +861,8 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
         layer = model.layers[i]
         partial = stack[blocks]
         messages = attn_res(
-            bank[:1],
-            bank[1],
+            bank[:1, shallow_prefix:],
+            bank[1, shallow_prefix:],
             None,
             model.message_queries[i - model.loop_core.start],
             None,
@@ -882,6 +885,7 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
                 norm.eps,
                 rows,
                 normalize=i != model.loop_core.start,
+                shallow_prefix=shallow_prefix,
             )
         xq, xk, xv = attn_inputs.unbind()
         attn = layer.attn
@@ -923,7 +927,15 @@ def _compact_layers(model, blocks, stack, inputs, bank, positions, tau, rows, bi
                 projected, positions, attn_out, stack[:blocks], last, query, None, owner=owner
             )
             mlp_inputs = compact_blend(
-                layer, slice(3, 4), mixed, messages[3:], norm.weight, norm.eps, rows, normalize=True
+                layer,
+                slice(3, 4),
+                mixed,
+                messages[3:],
+                norm.weight,
+                norm.eps,
+                rows,
+                normalize=True,
+                shallow_prefix=shallow_prefix,
             )
         mlp_out = layer.mlp(mlp_inputs[0])
         following = i + 1
@@ -973,9 +985,11 @@ def _full_compact_core(adapter, step, positions, tau):
     # on the runner stream. The graph owns only the fixed-shape descriptor.
     descriptors = np.zeros((7, tokens), dtype=np.int64)
     descriptors[0].fill(-2)
+    smallest = tokens
     row = 0
     for (depth, _), spans in groupby(step.ordered, attrgetter("depth", "last_core")):
         count = sum(1 for _ in spans)
+        smallest = min(smallest, count)
         tag = 2 * (count * kv.plans.size(1) + depth)
         for state in sources[row : row + count]:
             bank = state.bank
@@ -989,6 +1003,13 @@ def _full_compact_core(adapter, step, positions, tau):
                 bank.stride(0) if bank is not None else 0,
             )
             row += 1
+    floor = step.compact_cohort_floor
+    if floor is None:
+        bound = balanced_cohort_floor(tokens, kv.plans.size(1))
+        half = tokens // 2
+        prefix = bound > 1 and len(sources) >= half and all(s.bank is None for s in sources[:half])
+        floor = bound if prefix and smallest >= bound else 1
+    shallow_prefix = tokens // 2 if floor > 1 else 0
     rows = async_tensor_h2d(descriptors, device=positions.device)
     stack = first.stack.new_empty((first.stack.size(0), tokens, hidden))
 
@@ -1007,14 +1028,28 @@ def _full_compact_core(adapter, step, positions, tau):
             0.0,
             True,
         )
-        with _attention_metadata(kv.metadata(tokens)):
-            output = _compact_layers(
-                model, blocks, stack, inputs, bank, positions, tau, rows[0], None, kv
-            )
+        token = cohort_floor.set(floor)
+        try:
+            with _attention_metadata(kv.metadata(tokens)):
+                output = _compact_layers(
+                    model,
+                    blocks,
+                    stack,
+                    inputs,
+                    bank,
+                    positions,
+                    tau,
+                    rows[0],
+                    None,
+                    kv,
+                    shallow_prefix,
+                )
+        finally:
+            cohort_floor.reset(token)
         return output, restart
 
     terminal, restart = step.graphs.run(
-        ("compact_full", blocks),
+        ("compact_full", blocks, floor),
         step,
         compute,
         stack,

@@ -23,6 +23,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.models.inkling_sm90_decode import balanced_cohort_floor
 from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
 logger = init_logger("vllm.rlt.loop_graph")
@@ -575,10 +576,14 @@ class LoopCudaGraphs:
                             continue
                         modes = []
                         if tokens in getattr(self, "compact_sizes", ()):
-                            modes.append(None)
+                            modes.append((None, None))
                         if tokens in getattr(self, "compact_full_sizes", ()):
-                            modes.append(runner._compact_decode_kv)
-                        for kv in modes:
+                            kv = runner._compact_decode_kv
+                            modes.append((kv, 1))
+                            floor = balanced_cohort_floor(tokens, kv.plans.size(1))
+                            if floor > 1:
+                                modes.append((kv, floor))
+                        for kv, floor in modes:
                             compact_rows = tuple(replace(span, last_core=True) for span in spans)
                             compact = LoopExecution(
                                 LoopOp.CORE,
@@ -595,6 +600,7 @@ class LoopCudaGraphs:
                             )
                             compact.compact_core = True
                             compact.compact_decode = kv
+                            compact.compact_cohort_floor = floor
                             compact.context_limit = step.context_limit
                             compact.ordered = compact_rows
                             compact.core_group_metadata = (attn.attn_metadata,)
