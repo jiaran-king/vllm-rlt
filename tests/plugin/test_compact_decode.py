@@ -17,6 +17,24 @@ def test_stacked_pages_alias_each_depth_without_allocating(offsets, stride):
     assert depth_cache_view([caches[0], caches[0].clone()]) is None
 
 
+def test_extensible_commit_updates_captured_bounds_in_place():
+    pytest.importorskip("vllm")
+    import numpy as np
+
+    from vllm_rlt.models.inkling_compact_decode import CompactDecodeKV
+
+    cache = object.__new__(CompactDecodeKV)
+    cache.capacity = np.array([[20, 16], [16, 20]])
+    with torch.inference_mode():
+        cache.plans = torch.zeros((2, 2, 6), dtype=torch.int64)
+        captured = cache.plans[:, :, 3]
+    # Worker.extend_kv_cache runs after the inference-mode capture has ended.
+    cache.set_committed_blocks(7)
+    assert captured.tolist() == [[7, 7], [7, 7]]
+    cache.set_committed_blocks(19)
+    assert captured.tolist() == [[19, 16], [16, 19]]
+
+
 @pytest.mark.gpu
 def test_page_routing_graph_replays_overlaid_groups_dirty_rows_and_padding():
     from vllm_rlt.models.inkling_compact_decode import _route_decode_pages
