@@ -1,5 +1,7 @@
 """Dense decoder layer and per-pass KV owners for Ouro."""
 
+from itertools import groupby
+
 import torch
 from torch import nn
 from vllm.forward_context import get_forward_context
@@ -10,11 +12,13 @@ from vllm.model_executor.models.llama import LlamaDecoderLayer
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.models.ouro.attention import decode_attention, supported_metadata
 from vllm_rlt.models.ouro.norm import residual_norm
+from vllm_rlt.models.ouro.projection import batch_down
 from vllm_rlt.worker.loop_state import loop_execution
 
 
 class _OuroLayer(LlamaDecoderLayer):
     hopper_decode = False
+    batch_prompt_down = False
 
     def __init__(self, vllm_config, prefix):
         super().__init__(vllm_config, prefix)
@@ -71,7 +75,11 @@ class _OuroLayer(LlamaDecoderLayer):
             normalized = self.post_attention_layernorm(hidden)
         if projection_sizes != prefill_sizes:
             up = self._linear(self.mlp.gate_up_proj, normalized, projection_sizes)
-            mlp = self._linear(self.mlp.down_proj, self.mlp.act_fn(up), prefill_sizes)
+            activated = self.mlp.act_fn(up)
+            if self.batch_prompt_down:
+                mlp = self._down(activated, prefill_sizes, projection_sizes)
+            else:
+                mlp = self._linear(self.mlp.down_proj, activated, prefill_sizes)
         elif prefill_sizes:
             mlp = torch.cat([self.mlp(row) for row in normalized.split(prefill_sizes)])
         else:
@@ -79,6 +87,23 @@ class _OuroLayer(LlamaDecoderLayer):
         if fused:
             return residual_norm(mlp, hidden, self.post_attention_layernorm_2)[0]
         return hidden + self.post_attention_layernorm_2(mlp)
+
+    def _down(self, hidden, sizes, projection_sizes):
+        projection = self.mlp.down_proj
+        if not projection_sizes:
+            return batch_down(hidden, projection.weight)
+        outputs = []
+        offset = 0
+        for width, run in groupby(sizes):
+            count = sum(1 for _ in run)
+            length = width * count
+            block = hidden.narrow(0, offset, length)
+            if width == 128 and count > 1:
+                outputs.append(batch_down(block, projection.weight))
+            else:
+                outputs.extend(projection(row)[0] for row in block.split(width))
+            offset += length
+        return torch.cat(outputs)
 
     def _cache(self, depth):
         return self.pass_caches[depth - 1] if depth else self.self_attn.attn

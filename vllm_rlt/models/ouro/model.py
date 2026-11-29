@@ -366,8 +366,8 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         kv = []
         projection_sizes = prefill_sizes
         # For 128-row prompts on H20-3e the 2048-input projections retain their
-        # native BF16 reduction at these batch widths. The 5632-input down
-        # projection uses split-K and must keep its per-prompt row count.
+        # native BF16 reduction at these batch widths. The down projection
+        # separately preserves its native three-way split-K sum.
         if 1 < len(prefill_sizes) <= 32 and self._batch_prompt_projections:
             widths = []
             for full_prompt, consecutive in groupby(prefill_sizes, key=lambda n: n == 128):

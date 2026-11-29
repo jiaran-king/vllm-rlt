@@ -120,6 +120,12 @@ class _OuroModelState(DefaultModelState):
             and not envs.VLLM_BATCH_INVARIANT
             and torch.cuda.get_device_name(device) == "NVIDIA H20-3e"
         )
+        if model._batch_prompt_projections:
+            for layer in model.model.layers:
+                projection = layer.mlp.down_proj
+                layer.batch_prompt_down = (
+                    projection.bias is None and projection.weight.is_contiguous()
+                )
         # Unqualified singleton requests use their native, unpadded attention geometry.
         model.rlt_graph_warmup = self.batched_attention
         self._split_workspace = {}

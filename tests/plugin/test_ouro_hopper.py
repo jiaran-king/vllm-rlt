@@ -76,6 +76,17 @@ def test_decode_preserves_native_segment_partials_and_output(length):
         assert torch.equal(partial.transpose(1, 2)[active], reference.transpose(1, 2)[active])
 
 
+def test_grouped_down_preserves_native_prompt_rounding():
+    from vllm_rlt.models.ouro.projection import batch_down
+
+    torch.manual_seed(825)
+    x = torch.randn((32, 128, 5632), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((2048, 5632), device=x.device, dtype=x.dtype)
+    expected = torch.cat([torch.nn.functional.linear(row, weight) for row in x])
+    result = batch_down(x.flatten(0, 1), weight)
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+
+
 def test_residual_norm_rounds_before_the_second_variance():
     from vllm import _custom_ops
 
