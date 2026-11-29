@@ -17,7 +17,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.boundary_policy import BoundaryPolicy
-from vllm_rlt.core.kv_reservation import KVReservation, can_replay
+from vllm_rlt.core.kv_reservation import KVReservation, can_replay, full_depth_decode
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.core.request import LoopRequest, RequestState, SpanProgress, validate_request
@@ -96,11 +96,12 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         ):
             raise ValueError("rlt wavefront prefill requires per-pass Inkling KV and a valid chunk")
         self.log_stats = log_stats
+        self.hash_block_size = hash_block_size or block_size
         self.kv = KVCacheManager(
             kv_cache_config,
             self.max_model_len,
             block_size,
-            hash_block_size or block_size,
+            self.hash_block_size,
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             log_stats=log_stats,
         )
@@ -333,8 +334,14 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             if request.num_computed_tokens != span.token_start:
                 raise RuntimeError("rlt completed a token span ahead of its committed prefix")
             request.num_computed_tokens = span.token_end
-            if work.prefill:
-                self.kv.cache_blocks(request, min(span.token_end, request.num_prompt_tokens))
+            if self.kv.enable_caching and (
+                work.prefill
+                or (
+                    span.token_end % self.hash_block_size == 0
+                    and full_depth_decode(request, self.layout.num_loops)
+                )
+            ):
+                self.kv.cache_blocks(request, span.token_end)
             del state.spans[span.token_start]
             if work.produces_token:
                 tokens = token_rows.get(span.request_id, [])
@@ -397,6 +404,15 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             for client in clients
         }
         self._finished_by_client.clear()
+        cache_stats = self.kv.prefix_cache_stats
+        if cache_stats and (
+            cache_stats.requests or cache_stats.preempted_requests or cache_stats.reset
+        ):
+            # Report each admission once, including chunks without sampled output.
+            client = next(iter(results), 0)
+            if client not in results:
+                results[client] = EngineCoreOutputs()
+            results[client].scheduler_stats = self.make_stats()
         return results
 
     def _commit_tokens(self, request, tokens, grouped, *, logprobs):
@@ -407,6 +423,9 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             accepted.append(token)
             if check_stop(request, self.max_model_len):
                 break
+        prefill_stats = request.take_prefill_stats()
+        if prefill_stats is not None and self.kv.enable_caching:
+            prefill_stats.finalize(self.kv.estimate_cached_tokens(request))
         grouped[request.client_index].append(
             EngineCoreOutput(
                 request.request_id,
@@ -416,6 +435,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
                 ),
                 finish_reason=request.get_finished_reason(),
                 stop_reason=request.stop_reason,
+                prefill_stats=prefill_stats,
             )
         )
 
@@ -500,6 +520,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             num_running_reqs=running,
             num_waiting_reqs=waiting,
             kv_cache_usage=self.kv.usage,
+            prefix_cache_stats=self.kv.make_prefix_cache_stats(),
         )
 
     def get_grammar_bitmask(self, scheduler_output):

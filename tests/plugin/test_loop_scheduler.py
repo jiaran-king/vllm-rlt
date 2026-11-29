@@ -40,6 +40,7 @@ def scheduler_factory():
         graph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         include_finished_set=False,
         silu_and_mul=False,
+        log_stats=False,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
@@ -103,6 +104,7 @@ def scheduler_factory():
             4,
             4,
             include_finished_set=include_finished_set,
+            log_stats=log_stats,
         )
 
     return make
@@ -505,6 +507,87 @@ def test_prefix_hit_requires_the_final_op(scheduler_factory):
     assert coda.op is LoopOp.CODA
     complete(scheduler, coda)
     assert scheduler.kv.get_computed_blocks(other)[1] == 4
+
+
+@pytest.mark.parametrize(
+    ("ouro", "loops", "threshold", "expected_hit"),
+    [(False, 3, None, 8), (False, 1, None, 4), (True, 4, None, 8), (True, None, 0.35, 4)],
+)
+def test_next_turn_reuses_only_full_depth_committed_decode(
+    scheduler_factory, ouro, loops, threshold, expected_hit
+):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(prefix=True, ouro=ouro, log_stats=True)
+    prompt = [1, 2, 3, 4]
+    donor = request(
+        "first", loops, prompt=prompt, max_tokens=5, threshold=threshold, block_hasher=hasher
+    )
+    second = request("next", prompt=prompt + [42] * 5 + [9], block_hasher=hasher)
+    scheduler.add_request(donor)
+    while not donor.is_finished():
+        plan = scheduler.schedule()
+        if plan.spans[0].token_end == 8:
+            assert scheduler.kv.get_computed_blocks(second)[1] == 4
+        complete(scheduler, plan)
+    assert scheduler.kv.get_computed_blocks(second)[1] == expected_hit
+    scheduler.add_request(second)
+    receipts = []
+    admissions = []
+    while not second.is_finished():
+        output = complete(scheduler, scheduler.schedule()).get(0)
+        if output is not None:
+            if output.scheduler_stats is not None:
+                admissions.append(output.scheduler_stats.prefix_cache_stats)
+            receipts.extend(row.prefill_stats for row in output.outputs)
+    (stats,) = admissions
+    assert (stats.requests, stats.queries, stats.hits) == (1, 10, expected_hit)
+    first, *rest = receipts
+    assert (first.num_prompt_tokens, first.num_local_cached_tokens, first.num_computed_tokens) == (
+        10,
+        expected_hit,
+        10 - expected_hit,
+    )
+    assert first.num_cache_creation_tokens == 8 - expected_hit
+    assert rest == [None, None]
+
+
+def test_sparse_hybrid_cache_retains_discovered_shared_prefix(scheduler_factory):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(prefix=True)
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    groups = [
+        KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(spec)}),
+        KVCacheGroup.from_layers(
+            {"conv": SlidingWindowManager.layer_config(spec, sliding_window=3)}
+        ),
+    ]
+    scheduler.kv = KVCacheManager(
+        KVCacheConfig(64, [], groups, prefix_cache_retention_interval=0), 64, 4, 4
+    )
+    common = list(range(8))
+    hits = []
+    for turn in range(3):
+        req = request(str(turn), prompt=common + [20 + turn] * 8, max_tokens=1, block_hasher=hasher)
+        scheduler.add_request(req)
+        plan = scheduler.schedule()
+        hits.append(plan.spans[0].token_start)
+        complete(scheduler, plan)
+        while not req.is_finished():
+            complete(scheduler, scheduler.schedule())
+    # First sibling discovers a junction in full attention. Its SConv tail must
+    # be retained when CODA completes so the next sibling can actually use it.
+    assert hits == [0, 0, 8]
 
 
 @pytest.mark.parametrize("abort", [False, True], ids=["continue", "abort"])

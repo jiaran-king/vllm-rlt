@@ -6,6 +6,16 @@ from vllm.v1.request import RequestStatus
 from vllm_rlt.core.request import LoopRequest, SpanProgress
 
 
+def full_depth_decode(request: LoopRequest, num_loops: int) -> bool:
+    """Whether every saved decode position has prompt-equivalent pass KV."""
+    params = request.loop_params
+    return (params.target_loops or params.max_loops or num_loops) == num_loops and (
+        params.exit_threshold is None
+        or params.exit_threshold >= 1.0
+        or (params.min_loops or 1) == num_loops
+    )
+
+
 def can_replay(request: LoopRequest, num_loops: int) -> bool:
     # The first output was sampled from the full-depth prompt. Only
     # subsequent outputs have a committed decode position to reconstruct.
@@ -48,14 +58,21 @@ class KVReservation:
         request = state.request
         start = request.num_computed_tokens
         hit_blocks, hit_count = scheduler.kv.empty_kv_cache_blocks, 0
+        admission = not state.known_to_worker and not state.spans and start == 0
         if state.spans:
             last = next(reversed(state.spans.values()))
             start = last.start + last.count
-        elif not state.known_to_worker and start == 0:
-            # Only the original prompt has checkpoint-depth KV. A cached full-
-            # depth prefix from another request may include our generated IDs.
-            hit_blocks, hit_count, _ = scheduler.kv.get_computed_blocks(
-                request, max_cache_hit_length=request.num_prompt_tokens
+        elif admission:
+            # A preempted shallow request must reconstruct its generated IDs at
+            # their decode depth, even if a full-depth donor cached those IDs.
+            limit = (
+                request.num_prompt_tokens
+                if request.num_output_tokens
+                and not full_depth_decode(request, scheduler.layout.num_loops)
+                else None
+            )
+            hit_blocks, hit_count, request.shared_prefix_boundary = (
+                scheduler.kv.get_computed_blocks(request, max_cache_hit_length=limit)
             )
         start += hit_count
         input_token = (
@@ -126,6 +143,10 @@ class KVReservation:
                 ),
                 default=scheduler.max_model_len + 1,
             )
+        if admission:
+            scheduler.kv.record_prefix_cache_stats(request, hit_count)
+            if request.prefill_stats is not None and not request.num_preemptions:
+                request.prefill_stats.set(request.num_prompt_tokens, hit_count, 0)
         request.num_computed_tokens += hit_count
         request.status = RequestStatus.RUNNING
         params = request.loop_params
