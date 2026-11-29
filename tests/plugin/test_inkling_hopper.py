@@ -11,6 +11,45 @@ def hopper():
     return torch.Generator(device="cuda").manual_seed(413)
 
 
+def test_mxfp8_h20_schedule_selects_the_measured_bands_only():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling.hopper_tuning import _h20_ranges
+
+    def config(m, n, wn):
+        return dict(
+            block_shape=(m, n, 64),
+            warp_shape=(m, wn, 64),
+            mma_type="wgmma",
+            use_stream_k=False,
+            use_f16_accum=False,
+            num_stages=4,
+        )
+
+    original = config(40, 256, 64)
+    choices = [config(8, 128, 32), config(16, 256, 32), config(16, 256, 64), config(32, 256, 32)]
+    tuning = [(i, i + 1, c) for i, c in enumerate(choices)]
+    ranges = _h20_ranges(tuning, [(0, 16384, original)], 128, 8, nvfp4=False)
+    for tokens, want in (
+        (1, original),
+        (2, choices[0]),
+        (8, choices[0]),
+        (16, original),
+        (24, choices[1]),
+        (32, choices[1]),
+        (40, choices[2]),
+        (64, choices[2]),
+        (127, original),
+        (128, choices[3]),
+        (192, choices[3]),
+        (256, original),
+        (384, original),
+        (512, choices[3]),
+        (1024, choices[3]),
+        (1025, original),
+    ):
+        assert next(c for lo, hi, c in ranges if lo < 8 * tokens <= hi) is want
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("tokens", [1, 31, 64, 192, 1024])
 def test_rank64_blend_preserves_both_controller_roundings(hopper, tokens):

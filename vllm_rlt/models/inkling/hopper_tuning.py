@@ -42,7 +42,7 @@ def _hopper_ranges(humming, name, tuning):
     return result
 
 
-def _h20_ranges(tuning, ranges, num_experts, topk):
+def _h20_ranges(tuning, ranges, num_experts, topk, *, nvfp4):
     """Size indexed tiles for skewed routing on a single 78-SM H20.
 
     Low occupancy needs more column CTAs. Once the mean exceeds one
@@ -59,6 +59,24 @@ def _h20_ranges(tuning, ranges, num_experts, topk):
         (32 * num_experts, (24, 256, 32)),
         (64 * num_experts, (32, 256, 32)),
     )
+    if not nvfp4:
+        # Four MXFP8 CODA layers share these density bands. At 16 tokens the
+        # faster aggregate tiles slowed individual layers. The middle prefill
+        # bands also use the native choice where changing M did not win.
+        bands = tuple(
+            (tokens * topk, tile)
+            for tokens, tile in (
+                (1, None),
+                (8, (8, 128, 32)),
+                (16, None),
+                (32, (16, 256, 32)),
+                (64, (16, 256, 64)),
+                (127, None),
+                (192, (32, 256, 32)),
+                (384, None),
+                (1024, (32, 256, 32)),
+            )
+        )
     stock = {}
     for _, _, cfg in tuning:
         m, n, k = cfg["block_shape"]
@@ -77,7 +95,12 @@ def _h20_ranges(tuning, ranges, num_experts, topk):
                 candidate = stock.get((*tile, k, wk, original["mma_type"]))
                 if candidate is not None:
                     config = candidate
-                if candidate is not None and tile == (8, 128, 32) and config["num_stages"] == 4:
+                if (
+                    nvfp4
+                    and candidate is not None
+                    and tile == (8, 128, 32)
+                    and config["num_stages"] == 4
+                ):
                     # Halving N leaves shared memory for one more weight
                     # prefetch without sacrificing the three resident CTAs.
                     config = {**config, "num_stages": 5}
@@ -104,14 +127,16 @@ def tune_humming_experts(experts, *, h20):
         return False
     tune_indexed = (
         h20
-        and experts.nvfp4
+        and experts.topk == 8
         and humming.num_experts == 128
         and experts.shapes == ((2304, 2304), (2304, 1152))
     )
     for name, tuning in humming.tunings.items():
         ranges = _hopper_ranges(humming, name, tuning)
         if tune_indexed:
-            ranges = _h20_ranges(tuning, ranges, humming.num_experts, experts.topk)
+            ranges = _h20_ranges(
+                tuning, ranges, humming.num_experts, experts.topk, nvfp4=experts.nvfp4
+            )
         # The sorter and GEMM consume different representations of the same M tile.
         humming.tunings[name] = ranges
         humming.tuning_strs[name] = json.dumps(ranges)
