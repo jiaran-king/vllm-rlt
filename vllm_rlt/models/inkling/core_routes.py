@@ -174,3 +174,13 @@ def route_live_rows(state, blocks, inputs, routes, seq_idx, continue_width=None)
         tile,
     )
     return cont_stack, cont_prelude, cont_inputs, bank, term_stack, term_prelude, term_inputs
+
+
+def balanced_cohort_floor(tokens, depths):
+    # There are at most two exit variants per depth. Bucket a reasonably
+    # occupied cohort separately from the general (including singleton) case.
+    # Reserve a full 16-row MMA tile for each half of the controller GEMM.
+    if tokens < 32:
+        return 1
+    rows = (tokens + 2 * depths - 1) // (2 * depths)
+    return 1 << (rows - 1).bit_length()

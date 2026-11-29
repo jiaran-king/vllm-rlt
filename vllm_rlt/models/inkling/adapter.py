@@ -19,16 +19,9 @@ from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan
 from vllm_rlt.models.base import ExecutionGroup
-from vllm_rlt.models.inkling.compact_decode import execute_compact_core
 from vllm_rlt.models.inkling.core_routes import prepare_routes
-from vllm_rlt.models.inkling.hopper_logits import bind_logits_softcap
-from vllm_rlt.models.inkling.hopper_moe import bind_decode_experts
-from vllm_rlt.models.inkling.hopper_recurrent import bind_recurrent_kernels
-from vllm_rlt.models.inkling.hopper_tuning import tune_humming_experts
+from vllm_rlt.models.inkling.graphs import compact_core_forward
 from vllm_rlt.models.inkling.metadata import LoopInklingModelState
-from vllm_rlt.models.inkling.mixed_core import (
-    execute_mixed_core,
-)
 from vllm_rlt.models.inkling.state import (
     InklingExecution,
     InklingStateHandoff,
@@ -74,12 +67,11 @@ class LoopInklingForConditionalGeneration(
 ):
     rlt_loop_ops = True
     rlt_graph_warmup = True
-    rlt_partition_core_variants = True
 
     @staticmethod
     def execution_groups(runner, plan):
         op = plan.op
-        groups: dict[tuple | int | str, list[LoopSpan]] = defaultdict(list)
+        groups: dict[tuple[int, bool, bool] | int, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
         contains_prefill = any(span.prefill for span in plan.spans)
         compact_core = (
@@ -90,6 +82,7 @@ class LoopInklingForConditionalGeneration(
             and runner._can_reuse_inputs(plan.spans)
             and len({span.request_id for span in plan.spans}) == len(plan.spans)
             and len({span.depth for span in plan.spans}) > 1
+            and compact_core_forward() is not None
         )
         pack_core = runner._mixed_core or (runner._packed_prefill and contains_prefill)
         if op is LoopOp.CORE and runner.vllm_config.kv_transfer_config is None:
@@ -149,6 +142,14 @@ class LoopInklingForConditionalGeneration(
             for layer in self.model.layers:
                 _bind_uniform_decode_plan(layer.attn)
         elif current_platform.is_device_capability_family(90) and not envs.VLLM_BATCH_INVARIANT:
+            try:
+                from vllm_rlt.models.inkling.hopper_logits import bind_logits_softcap
+                from vllm_rlt.models.inkling.hopper_moe import bind_decode_experts
+                from vllm_rlt.models.inkling.hopper_recurrent import bind_recurrent_kernels
+                from vllm_rlt.models.inkling.hopper_tuning import tune_humming_experts
+            except ImportError:
+                self._rlt_kernel_plans_ready = True
+                return
             h20 = num_compute_units() == 78
             for layer in self.model.layers:
                 if tune_humming_experts(layer.mlp.experts, h20=h20):
@@ -187,12 +188,14 @@ class LoopInklingForConditionalGeneration(
         )
         tau = None if identity_scale else model._log_scaling_tau(positions)
         if step.compact_core:
-            return execute_compact_core(self, step, positions, tau)
+            return compact_core_forward()(self, step, positions, tau)
         if (
             step.op is LoopOp.CORE
             and not step.merged_core
             and len({(span.depth, span.last_core, span.propose_draft) for span in step.ordered}) > 1
         ):
+            from vllm_rlt.models.inkling.mixed_core import execute_mixed_core
+
             return execute_mixed_core(self, step, positions, tau)
         plan = [(False, False)] * 2
         workspace = model.allreduce_workspace

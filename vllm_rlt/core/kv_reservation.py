@@ -24,22 +24,25 @@ class KVReservation:
         self.blocked = None
         # Within allocated pages the ordinary forward has no KV delta. A sliding
         # window can still release an old page before the next append boundary.
-        managers = manager.coordinator.single_type_managers
-        plain_pages = (
-            ordinary
-            and not manager.enable_caching
-            and all(type(m) in (FullAttentionManager, SlidingWindowManager) for m in managers)
+        self.page_sizes = set()
+        self.retention = set()
+        if not ordinary or getattr(manager, "enable_caching", True):
+            return
+        managers = (
+            getattr(getattr(manager, "coordinator", None), "single_type_managers", None) or ()
         )
-        self.page_sizes = {m.block_size for m in managers} if plain_pages else set()
-        self.retention = (
-            {
+        if all(
+            type(m) in (FullAttentionManager, SlidingWindowManager)
+            and hasattr(m, "block_size")
+            and (type(m) is not SlidingWindowManager or hasattr(m, "num_retained_tokens"))
+            for m in managers
+        ):
+            self.page_sizes = {m.block_size for m in managers}
+            self.retention = {
                 (m.block_size, m.num_retained_tokens)
                 for m in managers
                 if type(m) is SlidingWindowManager
             }
-            if plain_pages
-            else set()
-        )
 
     def reserve(self, scheduler, state, budget, selected):
         request = state.request

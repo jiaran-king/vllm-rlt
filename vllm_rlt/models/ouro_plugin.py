@@ -439,7 +439,6 @@ class _OuroModelState(DefaultModelState):
 class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
     rlt_core_samples = True
-    rlt_batch_core_by_depth = True
     rlt_graph_warmup = True
 
     @staticmethod

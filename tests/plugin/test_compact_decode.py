@@ -265,3 +265,77 @@ def test_full_compact_result_retires_its_incoming_ordinary_frame(monkeypatch):
     assert restored.num_blocks == 1
     assert restored.bank is None
     assert restored.stack[:2].eq(11).all() and restored.inputs.eq(7).all()
+
+
+def test_full_route_declines_unresolved_cache_name():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling.compact_kv import CompactDecodeKV
+
+    cache = torch.ones(2, 1, 4, 4)
+    layer = SimpleNamespace(
+        attn=SimpleNamespace(_pass_cache=lambda depth: ("absent", cache)),
+        conv_states=[SimpleNamespace(prefix="conv", kv_cache=cache)],
+    )
+    runner = SimpleNamespace(
+        block_tables=object(),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["conv"], block_size=4)]
+        ),
+        get_model=lambda: SimpleNamespace(
+            model=SimpleNamespace(layers=[layer], loop_core=range(1))
+        ),
+    )
+    assert CompactDecodeKV.from_runner(runner) is None
+
+
+def test_piecewise_declines_non_bf16_conv_before_consuming_live_state(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.core.loop import LoopOp, LoopSpan
+    from vllm_rlt.models.inkling import compact_decode
+    from vllm_rlt.models.inkling.state import InklingExecution
+    from vllm_rlt.worker.loop_state import LoopExecution
+
+    layers = [
+        SimpleNamespace(conv_states=[SimpleNamespace(kv_cache=torch.empty(2, dtype=torch.float16))])
+    ]
+    adapter = SimpleNamespace(model=SimpleNamespace(layers=layers, loop_core=range(1)))
+    span = LoopSpan("a", 7, 1, 0)
+    live = object()
+    step = LoopExecution(
+        LoopOp.CORE, (span,), {"a": {7: live}}, {}, SimpleNamespace(can_run_compact=lambda _: True)
+    )
+    step.ordered = (span,)
+    step.model_payload = InklingExecution(core_group_metadata=({},))
+    monkeypatch.setattr(compact_decode, "_eager_compact_core", lambda a, s, p, t: s.state["a"][7])
+    assert compact_decode.execute_compact_core(adapter, step, torch.tensor([7]), None) is live
+
+
+def test_ordinary_inkling_loads_without_optional_compact_kernels():
+    pytest.importorskip("vllm")
+    import subprocess
+    import sys
+    import textwrap
+
+    script = textwrap.dedent("""
+        import sys
+        from types import SimpleNamespace as NS
+        from vllm_rlt.core.loop import LoopOp, LoopSpan
+        # Simulate a changed private kernel at the plugin import boundary.
+        from vllm.models.inkling2.nvidia.ops import loop as native_loop
+        del native_loop._blend_rms_norm_kernel
+        from vllm_rlt.models.inkling_plugin import LoopInklingForConditionalGeneration as Model
+        from vllm_rlt.models.inkling.core_routes import balanced_cohort_floor
+        assert balanced_cohort_floor(32, 3) == 8
+        assert "vllm_rlt.models.inkling.compact_decode" not in sys.modules
+        assert "vllm_rlt.models.inkling.sm90_attention" not in sys.modules
+        runner = NS(_compact_mixed_core=True, fast_prefill=None, _can_reuse_inputs=lambda _:True,
+                    _mixed_core=True, _packed_prefill=False,
+                    vllm_config=NS(kv_transfer_config=None),
+                    _merge_decode_core=False, _merge_prefill_core=False, _decode_state_slots=False)
+        spans = (LoopSpan("a", 8, 1, 0), LoopSpan("b", 8, 1, 1))
+        plan = NS(op=LoopOp.CORE, spans=spans, scheduled_spec_decode_tokens={})
+        groups = Model.execution_groups(runner, plan)
+        assert [g.spans for g in groups] == [(spans[0],), (spans[1],)]
+        assert all(not g.compact for g in groups)
+    """)
+    subprocess.run([sys.executable, "-c", script], check=True)

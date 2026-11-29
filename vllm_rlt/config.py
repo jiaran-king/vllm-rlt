@@ -5,7 +5,7 @@ from dataclasses import dataclass, fields
 
 from vllm_rlt.core.loop import LoopLayout
 
-BOUNDARY_POLICIES = ("auto", "lockstep", "free", "coalesced")
+BOUNDARY_POLICIES = ("auto", "lockstep", "coalesced", "free")
 
 
 @dataclass(frozen=True, slots=True)

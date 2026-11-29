@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import replace
+from functools import cache
 
 import torch
 from vllm import envs
@@ -14,14 +15,23 @@ from vllm.models.inkling.nvidia.sconv_swa_attn import (
 )
 
 from vllm_rlt.core.loop import LoopOp
-from vllm_rlt.models.inkling.compact_kv import CompactDecodeKV
-from vllm_rlt.models.inkling.sm90_attention import balanced_cohort_floor
+from vllm_rlt.models.inkling.core_routes import balanced_cohort_floor
 from vllm_rlt.models.inkling.state import InklingExecution, execution
 from vllm_rlt.worker.graph_staging import _same_view
 from vllm_rlt.worker.input_batches import permute_rows
 from vllm_rlt.worker.loop_state import LoopExecution, ordinary_capture_steps
 
 _SCONV_TOKEN_FIELDS = ("slot_mapping", "seq_idx", "query_start")
+
+
+@cache
+def compact_core_forward():
+    """Resolve optional kernel imports before committing a group to compact execution."""
+    try:
+        from vllm_rlt.models.inkling.compact_decode import execute_compact_core
+    except ImportError:
+        return None
+    return execute_compact_core
 
 
 class _PiecewiseGraphMetadata:
@@ -133,6 +143,8 @@ class InklingGraphState:
             and runner.dcp_size == 1
             and runner.ubatch_runner is None
         ):
+            from vllm_rlt.models.inkling.compact_kv import CompactDecodeKV
+
             runner.get_model().initialize_loop_kernels()
             self.compact_kv = CompactDecodeKV.from_runner(runner)
 
@@ -191,6 +203,8 @@ class InklingGraphState:
     @staticmethod
     def compact_widths(graphs):
         # Large controller GEMMs can change BF16 rounding and expert routing.
+        if compact_core_forward() is None:
+            return ()
         return tuple(n for n in graphs.decode_sizes if 2 <= n <= 64)
 
     @staticmethod
@@ -209,6 +223,8 @@ class InklingGraphState:
     stage_piecewise_metadata = staticmethod(_PiecewiseGraphMetadata)
 
     def capture_recipes(self, runner, graphs, rows, depth, metadata):
+        # Continuing Inkling rows restart from PRELUDE. The final CORE mix
+        # hands off to CODA, so a single depth sweep covers every legal exit.
         for step in ordinary_capture_steps(rows, depth, graphs, boundaries=True):
             step.model_payload = InklingExecution(
                 coda_tail_moe=self.coda_tail_enabled(runner) if step.op is LoopOp.CODA else False

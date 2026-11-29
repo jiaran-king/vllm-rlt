@@ -56,29 +56,71 @@ For synchronous execution, use `--no-async-scheduling` and
 `--scheduler-cls vllm_rlt.core.loop_scheduler.LoopScheduler`. The verified
 runtime configuration uses one data-parallel and one pipeline-parallel rank.
 
-## Inkling execution options
+## Single-GPU H20-3e serving presets
 
-`vllm-rlt serve` defaults to eager. To enable vLLM CUDA graph modes for
-Inkling, pass an explicit compilation configuration:
+### Inkling-2-Mini VarLoop
+
+Use lockstep for general variable-depth traffic. It finishes the ready CORE
+passes for a decode token before opening the next token boundary. The measured
+H20 configuration uses async scheduling, 64 request slots, a 1,024-token batch
+budget and separate FULL decode and PIECEWISE prefill graphs.
 
 ```bash
-vllm-rlt serve /path/to/inkling-varloop \
-  --language-model-only \
-  -cc '{"mode":0,"cudagraph_mode":"FULL_AND_PIECEWISE","use_breakable_cudagraph":true,"cudagraph_capture_sizes":[1,2,4,8,16,128]}'
+export VLLM_PLUGINS=rlt VLLM_USE_BREAKABLE_CUDAGRAPH=1
+INKLING_CC='{"mode":0,"cudagraph_mode":"FULL_AND_PIECEWISE","use_breakable_cudagraph":true,"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,192,256,384,512,768,1024]}'
+vllm-rlt serve "$INKLING" --served-model-name inkling --language-model-only \
+  --async-scheduling --generation-config vllm --no-enable-prefix-caching \
+  --max-num-batched-tokens 1024 --max-num-seqs 64 --gpu-memory-utilization 0.85 \
+  -cc "$INKLING_CC" --rlt-async-prefill-lookahead --rlt-packed-prefill \
+  --rlt-merge-decode-core --rlt-merge-prefill-core --rlt-boundary-policy lockstep
 ```
 
-The vLLM worker warmup captures the selected Inkling shapes before serving.
-`FULL` captures uniform decode operations. `PIECEWISE` captures the stable
-parts of the operation and runs dynamic attention eagerly. Mixed-depth CORE
-and unmatched shapes use eager execution.
+Set `INKLING` to the checkpoint path. For fixed-three responses send
+`{"rlt_target_loops":3}` in `vllm_xargs`. For variable depth set the target to
+1, 2 or 3 per request.
 
-Use `--rlt-mixed-core` to share CORE projections and MLP/MoE, and
-`--rlt-packed-prefill` to run ragged prompt chunks in the same CORE forward.
-The latter works with `--rlt-wavefront-prefill --rlt-prefill-chunk-size 16`.
-`--rlt-self-speculation --rlt-decode-pipeline` allows Inkling to start one
-tentative token before verifying the prior proposal. These flags are opt-in.
-The [development log](docs/plugin-development.md) records output comparisons,
-including concurrent cases with token differences.
+For shallow-heavy queues where one-loop latency matters most, replace the last
+policy argument with `--rlt-boundary-policy coalesced --rlt-mixed-core
+--rlt-compact-mixed-core`. Coalescing can improve one-loop latency while
+lengthening the three-loop tail. Both mixed CORE flags are required to share
+projections and MoE across depths on a connector-free worker. Eligible decode
+uses compact FULL with validated KV views. A supported PIECEWISE bucket uses
+live per-depth attention. Other compact shapes use ragged eager execution.
+Unavailable compact kernels select ordinary depth groups.
+
+`--rlt-boundary-policy` accepts `auto`, `lockstep`, `coalesced` and `free`.
+`free` schedules ready stages without a token-boundary preference.
+`auto` honors the legacy finish/coalesce flags and defaults to `free`.
+Without an explicit graph mode the CLI defaults to eager execution.
+`--rlt-wavefront-prefill --rlt-prefill-chunk-size 16` enables prompt wavefronts.
+`--rlt-self-speculation --rlt-decode-pipeline` enables tentative-token verification.
+
+### Ouro-1.4B
+
+Use the BF16 checkpoint at revision `574fa66cb8bf5abdc979642d01cf2b79b16bfab1`,
+synchronous scheduling, Triton attention and one GPU. This example captures
+all 32 decode widths and the eight prompt buckets used at the 1,024-token
+budget. Set `OURO` to the checkpoint path.
+
+```bash
+export VLLM_PLUGINS=rlt VLLM_USE_BREAKABLE_CUDAGRAPH=1
+OURO_CC='{"mode":0,"cudagraph_mode":"FULL_AND_PIECEWISE","use_breakable_cudagraph":true,"decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],"prefill_cudagraph_capture_token_sizes":[128,256,384,512,640,768,896,1024]}'
+vllm-rlt serve "$OURO" --served-model-name ouro --trust-remote-code \
+  --dtype bfloat16 --attention-backend TRITON_ATTN --no-async-scheduling \
+  --generation-config vllm --no-enable-prefix-caching --max-model-len 2048 \
+  --max-num-seqs 32 --max-num-batched-tokens 1024 --gpu-memory-utilization 0.55 \
+  -cc "$OURO_CC"
+```
+
+For concurrent 128-token prompts use a 4,096-token budget when capture memory
+allows. Change `--max-num-batched-tokens` to `4096` and the prefill grid to
+`[128,256,512,1024,2048,3072,3968,4096]`. This fits 32 complete prompts in
+one batch and costs additional graph memory and startup time. Fixed-four
+requests set `{"rlt_target_loops":4}`. For learned per-token exits set
+`{"rlt_exit_threshold":0.35,"rlt_min_loops":1,"rlt_max_loops":4}` in
+`vllm_xargs`. Batched recurrent attention requires one rank, BF16 model and KV,
+SM90 and loaded Triton attention implementations at every depth. Other
+configurations use singleton execution and native KV backfill.
 
 ## Documentation
 

@@ -11,6 +11,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_rlt.models.inkling.compact_blend import compact_blend
 from vllm_rlt.models.inkling.compact_kv import gather_decode_state
+from vllm_rlt.models.inkling.core_routes import balanced_cohort_floor
 from vllm_rlt.models.inkling.hopper_recurrent import project_streams
 from vllm_rlt.models.inkling.mixed_core import (
     _attention_metadata,
@@ -25,7 +26,7 @@ from vllm_rlt.models.inkling.piecewise import (
     _compact_groups,
     _CompactMix,
 )
-from vllm_rlt.models.inkling.sm90_attention import balanced_cohort_floor, cohort_floor
+from vllm_rlt.models.inkling.sm90_attention import cohort_floor
 from vllm_rlt.models.inkling.state import _InklingState, execution
 
 
@@ -272,22 +273,31 @@ def execute_compact_core(adapter, step, positions, tau):
     if graphs is None or not graphs.can_run_compact(positions.numel()):
         return _eager_compact_core(adapter, step, positions, tau)
 
-    groups, states = [], []
+    groups, span_groups = [], []
     offset = 0
     for index, ((depth, terminal), spans) in enumerate(
         groupby(step.ordered, attrgetter("depth", "last_core"))
     ):
         metadata = execution(step).core_group_metadata[index]
         spans = tuple(spans)
-        state = _InklingState.concatenate(
-            [step.state[span.request_id].pop(span.token_start) for span in spans]
-        )
-        rows = slice(offset, offset + state.prelude.shape[0])
+        rows = slice(offset, offset + sum(s.token_count for s in spans))
         groups.append((depth, rows, metadata))
-        states.append((state, rows, spans, terminal))
+        span_groups.append((rows, spans, terminal))
         offset = rows.stop
 
     model = adapter.model
+    bindings = _compact_conv_bindings(model, groups, positions.device)
+    if bindings is None:
+        return _eager_compact_core(adapter, step, positions, tau)
+    states = [
+        (
+            _InklingState.concatenate([step.state[s.request_id].pop(s.token_start) for s in spans]),
+            rows,
+            spans,
+            terminal,
+        )
+        for rows, spans, terminal in span_groups
+    ]
     tokens = positions.numel()
     first = states[0][0]
     blocks = first.num_blocks
@@ -306,7 +316,6 @@ def execute_compact_core(adapter, step, positions, tau):
             bank[:, rows].copy_(state.bank)
 
     tags = async_tensor_h2d(row_groups, device=stack.device)
-    bindings = _compact_conv_bindings(model, groups, stack.device)
 
     def compute(stack, inputs, bank, positions, tau, tags, bindings):
         return _compact_layers(model, blocks, stack, inputs, bank, positions, tau, tags, bindings)

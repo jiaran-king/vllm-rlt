@@ -22,13 +22,6 @@ from vllm.triton_utils import tl, triton
 cohort_floor = ContextVar("rlt_compact_cohort_floor", default=1)
 
 
-def balanced_cohort_floor(tokens, depths):
-    # There are at most two exit variants per depth. Bucket a reasonably
-    # occupied cohort separately from the general (including singleton) case.
-    # Reserve a full 16-row MMA tile for each half of the controller GEMM.
-    return triton.next_power_of_2(triton.cdiv(tokens, 2 * depths)) if tokens >= 32 else 1
-
-
 _GATED = tl.constexpr(MODE_GATED)
 _OUT_LSE = tl.constexpr(MODE_OUT_LSE)
 _PARTIAL = tl.constexpr(MODE_PARTIAL)

@@ -28,12 +28,18 @@ class ExecutionGroup:
 
 
 class LoopModelAdapter(Protocol):
+    """Ordinary sampling CODA must fit in one group for MRv2's final sampler callback."""
+
     def execution_groups(
         self, runner: LoopModelRunner, plan: LoopSchedulerOutput
     ) -> list[ExecutionGroup]: ...
 
 
 class LoopModelState(Protocol):
+    """Optional hooks are prepare_capture(runner, graphs), release_profile_capture(),
+    invalidate_input_storage(graphs) and on_kv_committed(num_blocks).
+    """
+
     def capture_recipes(
         self,
         runner: LoopModelRunner,

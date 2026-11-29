@@ -6,14 +6,14 @@ from vllm import envs
 from vllm.utils.math_utils import cdiv
 
 
-def _hopper_ranges(experts, humming, name, tuning):
+def _hopper_ranges(humming, name, tuning):
     # At one 64-row tile per expert, uneven routing often starts a nearly empty second tile.
     rows = 64 * humming.num_experts
     smaller = next((c for lo, hi, c in tuning if lo < rows // 2 <= hi), None)
     result = []
     for lo, hi, config in tuning:
         block, warp = config["block_shape"], config["warp_shape"]
-        if experts.ep_size == 1 and not config["use_stream_k"] and config["num_ctas_per_sm"] > 2:
+        if not config["use_stream_k"] and config["num_ctas_per_sm"] > 2:
             # Each routed row can start at most one M tile. With no K split,
             # two resident CTAs per SM cover even the least concentrated route.
             n_tiles = cdiv(humming.configs[name].shape_n, block[1])
@@ -23,6 +23,10 @@ def _hopper_ranges(experts, humming, name, tuning):
                 lo = end
         if (
             smaller is not None
+            and not config["use_stream_k"]
+            and not smaller["use_stream_k"]
+            and not config["use_f16_accum"]
+            and not smaller["use_f16_accum"]
             and lo < min(hi, rows)
             and block[0] == 64
             and smaller["block_shape"][0] < block[0]
@@ -88,22 +92,24 @@ def _h20_ranges(tuning, ranges, num_experts, topk):
 
 
 def tune_humming_experts(experts, *, h20):
-    if envs.VLLM_BATCH_INVARIANT:
+    humming = getattr(experts, "humming", None)
+    if envs.VLLM_BATCH_INVARIANT or humming is None:
         return False
-    from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
+    try:
+        from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
+    except ImportError:
+        return False
 
-    humming = experts.humming
-    if not isinstance(humming, HummingExperts):
+    if not isinstance(humming, HummingExperts) or experts.ep_size != 1:
         return False
     tune_indexed = (
         h20
-        and experts.ep_size == 1
         and experts.nvfp4
         and humming.num_experts == 128
         and experts.shapes == ((2304, 2304), (2304, 1152))
     )
     for name, tuning in humming.tunings.items():
-        ranges = _hopper_ranges(experts, humming, name, tuning)
+        ranges = _hopper_ranges(humming, name, tuning)
         if tune_indexed:
             ranges = _h20_ranges(tuning, ranges, humming.num_experts, experts.topk)
         # The sorter and GEMM consume different representations of the same M tile.

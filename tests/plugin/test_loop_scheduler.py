@@ -39,6 +39,7 @@ def scheduler_factory():
         capture_sizes=(),
         graph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         include_finished_set=False,
+        silu_and_mul=False,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
@@ -79,6 +80,7 @@ def scheduler_factory():
             ),
             additional_config={
                 "rlt_wavefront_prefill": wavefront,
+                "rlt_silu_and_mul": silu_and_mul,
                 "rlt_prefill_chunk_size": 4,
                 "rlt_self_speculation": speculate,
                 "rlt_decode_pipeline": pipeline,
@@ -1336,3 +1338,26 @@ def test_prompt_admission_prices_only_available_capture_modes(
     )
     assert scheduler.boundary.prompt_sizes == prompts
     assert scheduler.boundary.decode_sizes == decode
+
+
+@pytest.mark.parametrize(("ordinary", "caching"), [(False, False), (True, True)])
+def test_only_uncached_ordinary_reservations_inspect_private_managers(ordinary, caching):
+    pytest.importorskip("vllm")
+    from vllm_rlt.core.kv_reservation import KVReservation
+
+    class Manager:
+        enable_caching = caching
+
+        @property
+        def coordinator(self):
+            pytest.fail("ineligible reservation read the private coordinator")
+
+    for manager in (Manager(), SimpleNamespace(enable_caching=False)):
+        reservation = KVReservation(manager, ordinary)
+        assert not reservation.page_sizes and not reservation.retention
+
+
+def test_compiled_ouro_activation_follows_model_layout(scheduler_factory):
+    with pytest.raises(ValueError, match="requires an Ouro model"):
+        scheduler_factory(silu_and_mul=True)
+    assert scheduler_factory(ouro=True, silu_and_mul=True).layout.early_exit

@@ -9,8 +9,10 @@ _BOOL_OPTIONS = {
     "wavefront-prefill": "Schedule Inkling prompt chunks at different CORE depths.",
     "packed-prefill": "Pack mixed Inkling prefill CORE rows into one ragged batch.",
     "decode-pipeline": "Start the next Inkling token before draft validation.",
-    "mixed-core": "Share Inkling CORE projections and MoE across pass depths.",
-    "compact-mixed-core": "Test shared Inkling CORE with compact MRv2 attention groups.",
+    "mixed-core": "Enable mixed-depth Inkling CORE. Connector-free serving also requires "
+    "--rlt-compact-mixed-core to share projections across depths.",
+    "compact-mixed-core": "With --rlt-mixed-core, use eligible compact FULL decode or "
+    "PIECEWISE/ragged eager CORE. Pair with coalesced for shallow-heavy Inkling traffic.",
     "self-speculation": "Enable Inkling's single-candidate greedy draft.",
     "merge-decode-core": "Run terminal and continuing Inkling decode rows together at each depth.",
     "merge-prefill-core": "Share each CORE with terminal rows and rows that continue past it.",
@@ -48,7 +50,9 @@ def add_runtime_args(parser: ArgumentParser) -> None:
         "--rlt-boundary-policy",
         action=_BoundaryPolicyAction,
         choices=BOUNDARY_POLICIES,
-        help="Decode boundary scheduling. Auto follows the legacy flags and defaults to free.",
+        help="Inkling decode boundaries. Lockstep finishes the current token, coalesced groups "
+        "partial boundaries, and free schedules ready work. Auto follows legacy flags or "
+        "defaults to free.",
     )
     group.add_argument(
         "--rlt-prefill-chunk-size", type=int, help="Maximum prompt tokens in a wavefront chunk."

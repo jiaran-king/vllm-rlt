@@ -3,8 +3,6 @@
 from dataclasses import fields, replace
 
 import torch
-from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
-from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
 from vllm.config.compilation import (
     CUDAGraphMode,
 )
@@ -175,10 +173,14 @@ class _GraphEntry:
         self.stack_input_blocks = stack_input_blocks
         self.padding = padding if self.borrowed_padding else None
         if mode is CUDAGraphMode.FULL:
+            from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
+
             self.forward = CUDAGraphWrapper(
                 function, config, mode, CUDAGraphOptions(gc_disable=True)
             )
         else:
+            from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+
             self.forward = BreakableCUDAGraphWrapper(function, config, mode)
 
     def stage_metadata(self, metadata):

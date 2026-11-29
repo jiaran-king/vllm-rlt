@@ -23,3 +23,8 @@ def layer_costs(model_config) -> tuple[int, int]:
     loop = text.loop_config
     core = loop["core_end"] - loop["core_start"]
     return core, text.num_hidden_layers - core
+
+
+def validate_model_options(layout: LoopLayout, options) -> None:
+    if options.silu_and_mul and not layout.early_exit:
+        raise ValueError("rlt_silu_and_mul requires an Ouro model")

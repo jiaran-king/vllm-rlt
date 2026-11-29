@@ -17,7 +17,6 @@ from vllm_rlt.core.loop import LoopLayout, LoopOp
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.models.base import LoopModelAdapter
 from vllm_rlt.worker.input_batches import LoopInputBatches, _DecodeCohort
-from vllm_rlt.worker.loop_graph import LoopCudaGraphs
 from vllm_rlt.worker.loop_state import LoopExecution, PreparedBatch, loop_execution
 
 logger = init_logger("vllm.rlt.loop_model_runner")
@@ -26,11 +25,11 @@ logger = init_logger("vllm.rlt.loop_model_runner")
 class LoopModelRunner(LoopInputBatches, GPUModelRunner):
     def __init__(self, vllm_config, device, graph_mode):
         super().__init__(vllm_config, device)
-        self._loop_graphs = (
-            LoopCudaGraphs(vllm_config, graph_mode)
-            if graph_mode not in (None, CUDAGraphMode.NONE)
-            else None
-        )
+        self._loop_graphs = None
+        if graph_mode not in (None, CUDAGraphMode.NONE):
+            from vllm_rlt.worker.loop_graph import LoopCudaGraphs
+
+            self._loop_graphs = LoopCudaGraphs(vllm_config, graph_mode)
         self._loop_states: dict[str, dict[int, object]] = {}
         self._draft_states: dict[str, dict[int, object]] = {}
         self._loop_completion: ModelRunnerOutput | None = None

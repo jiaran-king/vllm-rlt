@@ -180,8 +180,8 @@ class CompactDecodeKV:
                 target.kv_cache, starts, scales = stacked
                 descriptors = []
                 for (name, cache), base, scale in zip(named, starts, scales, strict=True):
-                    g = group_ids[name]
-                    if cache.size(2) != groups[g].block_size:
+                    g = group_ids.get(name)
+                    if g is None or cache.size(2) != groups[g].block_size:
                         return None  # Subdivided manager pages need a different mapping.
                     descriptors.append(
                         (

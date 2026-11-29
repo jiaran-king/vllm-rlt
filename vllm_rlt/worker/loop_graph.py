@@ -46,9 +46,6 @@ class LoopCudaGraphs:
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
-        # The final CORE mix is always a coda handoff. Continuing requests
-        # restart from their prelude, so one pass captures every legal exit.
-        targets = (depth,)
         steps_per_decode = depth + int(layout.has_prelude) + int(layout.has_coda)
         self.warming_up = True
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
@@ -67,7 +64,7 @@ class LoopCudaGraphs:
         is_compact = getattr(state, "is_compact_variant", lambda variant: False)
         try:
             for tokens in reversed(self.decode_sizes):
-                self._warm_shape(runner, tokens, tokens, False, targets)
+                self._warm_shape(runner, tokens, tokens, False, depth)
                 if full_decode:
                     captured = len(
                         {
@@ -89,7 +86,7 @@ class LoopCudaGraphs:
                         )
             for tokens in reversed(self.prefill_sizes):
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
-                self._warm_shape(runner, requests, tokens, True, targets)
+                self._warm_shape(runner, requests, tokens, True, depth)
                 variants = {
                     key[1]
                     for key in self.entries
@@ -105,7 +102,7 @@ class LoopCudaGraphs:
                         tokens, self.prefill_sizes, self.config.scheduler_config.max_num_seqs
                     )
                     if len(rows) > requests:
-                        self._warm_shape(runner, len(rows), tokens, True, targets)
+                        self._warm_shape(runner, len(rows), tokens, True, depth)
             self.compact_sizes = tuple(
                 sorted(
                     {
@@ -167,7 +164,7 @@ class LoopCudaGraphs:
             return None
         return self.piecewise_sizes[index]
 
-    def _warm_shape(self, runner, requests, tokens, prefill, targets):
+    def _warm_shape(self, runner, requests, tokens, prefill, depth):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
         query_len, extra = divmod(tokens, requests)
@@ -185,10 +182,10 @@ class LoopCudaGraphs:
         )
         inputs = runner.input_buffers
         # Match MRv2 InputBatch.make_dummy's distribution, including the remainder.
-        rows = [
+        rows = tuple(
             LoopSpan(str(index), 0, query_len + (index >= requests - extra), 0, prefill=prefill)
             for index in range(requests)
-        ]
+        )
         state: LoopModelState = runner.model_state
         if isinstance(attn.attn_metadata, dict):
             storage = frozenset()
@@ -211,18 +208,15 @@ class LoopCudaGraphs:
                 slot_mapping=attn.slot_mappings,
                 is_padding=inputs.is_padding[:tokens],
             ):
-                for num_loops in targets:
-                    for step in state.capture_recipes(
-                        runner, self, rows, num_loops, attn.attn_metadata
-                    ):
-                        context = loop_execution.set(step)
-                        try:
-                            model(
-                                input_ids=inputs.input_ids[:tokens],
-                                positions=inputs.positions[:tokens],
-                            )
-                        finally:
-                            loop_execution.reset(context)
+                for step in state.capture_recipes(runner, self, rows, depth, attn.attn_metadata):
+                    context = loop_execution.set(step)
+                    try:
+                        model(
+                            input_ids=inputs.input_ids[:tokens],
+                            positions=inputs.positions[:tokens],
+                        )
+                    finally:
+                        loop_execution.reset(context)
         finally:
             self._capture_metadata = None
             self._capture_piecewise = None

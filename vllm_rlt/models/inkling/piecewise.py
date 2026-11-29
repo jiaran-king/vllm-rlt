@@ -115,6 +115,8 @@ def _compact_conv_bindings(model, groups, device):
         for j, i in enumerate(model.loop_core):
             owner = model.layers[i].conv_states[depth]
             cache = owner.kv_cache
+            if cache.dtype != torch.bfloat16:
+                return None
             md = metadata[owner.prefix]
             bindings[j, g] = (
                 rows.start,

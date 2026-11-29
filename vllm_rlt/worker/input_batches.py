@@ -29,7 +29,11 @@ def supports_dirty_gather(tables):
         "block_sizes_tensor",
         "has_sliding_window_groups",
     )
-    return _GATHER_ABI and all(hasattr(tables, field) for field in required)
+    return (
+        _GATHER_ABI
+        and all(hasattr(tables, field) for field in required)
+        and getattr(tables.num_blocks, "gpu", None) is not None
+    )
 
 
 _gather_block_tables_kernel = getattr(block_table, "_gather_block_tables_kernel", None)

@@ -22,7 +22,7 @@ from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.core.request import LoopRequest, RequestState, SpanProgress, validate_request
 from vllm_rlt.core.selection import SpanSelection
-from vllm_rlt.models.specs import shares_pass_cache
+from vllm_rlt.models.specs import shares_pass_cache, validate_model_options
 
 logger = init_logger("vllm.rlt.loop_scheduler")
 
@@ -85,8 +85,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             raise ValueError("rlt_decode_pipeline requires async self-speculation and per-pass KV")
         if self.self_speculation and not self.layout.has_coda:
             raise ValueError("rlt self-speculation requires Inkling's Coda")
-        if options.silu_and_mul and not self.layout.early_exit:
-            raise ValueError("rlt_silu_and_mul requires an Ouro model")
+        validate_model_options(self.layout, options)
         self.prefill_chunk_size = options.prefill_chunk_size or max(
             1, self.max_num_batched_tokens // self.layout.num_loops
         )
