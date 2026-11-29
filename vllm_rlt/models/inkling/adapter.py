@@ -21,6 +21,8 @@ from vllm_rlt.core.loop import LoopOp, LoopSpan
 from vllm_rlt.models.base import ExecutionGroup
 from vllm_rlt.models.inkling.compact_decode import execute_compact_core
 from vllm_rlt.models.inkling.core_routes import prepare_routes
+from vllm_rlt.models.inkling.hopper_logits import bind_logits_softcap
+from vllm_rlt.models.inkling.hopper_moe import bind_decode_experts
 from vllm_rlt.models.inkling.hopper_recurrent import bind_recurrent_kernels
 from vllm_rlt.models.inkling.hopper_tuning import tune_humming_experts
 from vllm_rlt.models.inkling.metadata import LoopInklingModelState
@@ -149,8 +151,10 @@ class LoopInklingForConditionalGeneration(
         elif current_platform.is_device_capability_family(90) and not envs.VLLM_BATCH_INVARIANT:
             h20 = num_compute_units() == 78
             for layer in self.model.layers:
-                tune_humming_experts(layer.mlp.experts, h20=h20)
+                if tune_humming_experts(layer.mlp.experts, h20=h20):
+                    bind_decode_experts(layer.mlp.experts)
             if h20:
+                bind_logits_softcap(self.logits_processor)
                 for i in self.model.loop_core:
                     bind_recurrent_kernels(self.model.layers[i])
         self._rlt_kernel_plans_ready = True

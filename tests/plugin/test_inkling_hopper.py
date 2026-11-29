@@ -199,3 +199,59 @@ def test_live_routes_reuse_one_kernel_across_source_strides_and_row_counts(hoppe
             bank[:, continuing:],
         ):
             assert torch.count_nonzero(padding) == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [1, 3, 15, 24, 32, 64])
+def test_decode_alignment_preserves_routed_rows_and_tile_padding(hopper, tokens):
+    from vllm_rlt.models.inkling.hopper_moe import align_decode
+
+    experts, topk = 128, 8
+    # A common hot expert spans tiles. The remaining slots can move to
+    # different experts each replay, including an entirely padded batch.
+    ids = torch.randint(experts, (tokens, topk), device="cuda", dtype=torch.int32, generator=hopper)
+    ids[:, 0] = 0
+    for tile in (8, 16):
+        for mask in (False, True):
+            routed = ids.masked_fill(torch.arange(tokens, device="cuda")[:, None] % 3 == 2, -1)
+            if mask:
+                routed.fill_(-1)
+            sorted_ids, expert_ids, total = align_decode(routed, tile, experts)
+            expected_rows, expected_experts = [], []
+            by_expert = [[] for _ in range(experts)]
+            for row, expert in enumerate(routed.flatten().tolist()):
+                if expert >= 0:
+                    by_expert[expert].append(row)
+            for expert, rows in enumerate(by_expert):
+                expected_experts.extend([expert] * ((len(rows) + tile - 1) // tile))
+                expected_rows.extend(rows + [routed.numel()] * (-len(rows) % tile))
+            assert total.item() == len(expected_rows)
+            assert sorted_ids[: len(expected_rows)].tolist() == expected_rows
+            assert expert_ids[: len(expected_experts)].tolist() == expected_experts
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [1, 16, 32, 64])
+def test_softcap_preserves_native_fp32_vocabulary_logits(hopper, tokens):
+    from vllm.models.inkling2.nvidia.model import Inkling2LogitsProcessor
+
+    from vllm_rlt.models.inkling.hopper_logits import bind_logits_softcap
+
+    processor = object.__new__(Inkling2LogitsProcessor)
+    torch.nn.Module.__init__(processor)
+    processor.head_dtype = torch.float32
+    processor.org_vocab_size = 200058
+    processor.soft_cap = 30.0
+    processor.scale = 1.0
+    processor.logits_as_input = False
+    processor._apply_head = lambda head, hidden, bias: hidden
+    head = SimpleNamespace(tp_size=1)
+    logits = torch.randn((tokens, 201024), device="cuda", generator=hopper) * 24
+    logits[0, :6] = logits.new_tensor([0.0, -0.0, float("inf"), -float("inf"), 30.0, -30.0])
+    native = processor.forward
+    bind_logits_softcap(processor)
+    assert processor.forward.__func__ is not native.__func__
+    for skip_gather in (False, True):
+        expected = native(head, logits, skip_gather=skip_gather)
+        actual = processor(head, logits, skip_gather=skip_gather)
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))

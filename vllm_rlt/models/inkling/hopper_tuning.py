@@ -89,12 +89,12 @@ def _h20_ranges(tuning, ranges, num_experts, topk):
 
 def tune_humming_experts(experts, *, h20):
     if envs.VLLM_BATCH_INVARIANT:
-        return
+        return False
     from vllm.models.inkling2.nvidia.ops.moe_sm90 import HummingExperts
 
     humming = experts.humming
     if not isinstance(humming, HummingExperts):
-        return
+        return False
     tune_indexed = (
         h20
         and experts.ep_size == 1
@@ -109,3 +109,4 @@ def tune_humming_experts(experts, *, h20):
         # The sorter and GEMM consume different representations of the same M tile.
         humming.tunings[name] = ranges
         humming.tuning_strs[name] = json.dumps(ranges)
+    return tune_indexed
