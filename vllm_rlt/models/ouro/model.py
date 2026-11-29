@@ -4,7 +4,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from itertools import groupby
 
-import numpy as np
 import torch
 from torch import nn
 from vllm.config.compilation import CUDAGraphMode
@@ -13,6 +12,7 @@ from vllm.model_executor.models.llama import LlamaForCausalLM
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.models.base import ExecutionGroup
+from vllm_rlt.models.ouro.decode import DecodeTokenBatch
 from vllm_rlt.models.ouro.layer import _OuroLayer
 from vllm_rlt.models.ouro.metadata import _OuroModelState
 from vllm_rlt.worker.kv_updates import backfill_kv, mask_slot_mapping
@@ -20,17 +20,9 @@ from vllm_rlt.worker.loop_state import loop_execution
 
 
 @dataclass(slots=True)
-class _OuroToken:
-    hidden: torch.Tensor
-    masses: torch.Tensor
-    exit_depth: int
-
-
-@dataclass(slots=True)
 class _OuroState:
     hidden: torch.Tensor
     remaining: torch.Tensor | None = None
-    token: _OuroToken | None = None
 
 
 @dataclass(slots=True)
@@ -83,6 +75,30 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         groups = defaultdict(list)
         lanes = defaultdict(int)
         route = runner.model_state.decode_kv
+        if (
+            getattr(plan, "finish_decode_batch", False)
+            and route is not None
+            and route.if_else is not None
+            and len(plan.spans) <= 32
+        ):
+            first = plan.spans[0]
+            if all(
+                span.exit_threshold == first.exit_threshold and span.min_loops == first.min_loops
+                for span in plan.spans
+            ):
+                # Complete a staggered cohort at its current depths. Subsequent
+                # tokens start together even when rows choose different exits.
+                by_depth = defaultdict(list)
+                for span in plan.spans:
+                    by_depth[span.depth].append(span)
+                graphs = runner._loop_graphs
+                if all(
+                    graphs.padded_decode_size(len(rows)) == len(rows) for rows in by_depth.values()
+                ):
+                    return [
+                        ExecutionGroup(tuple(rows), payload=DecodeTokenBatch(route))
+                        for rows in by_depth.values()
+                    ]
         for span in plan.spans:
             depth = None if route is not None and not span.prefill else span.depth
             key = (
@@ -103,26 +119,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     by_depth[span.depth].append(span)
                 result.extend(ExecutionGroup(tuple(group)) for group in by_depth.values())
             else:
-                payload = route if mixed else None
-                first = spans[0]
-                if (
-                    len(spans) == 1
-                    and first.check_exit
-                    and not first.prefill
-                    and route is not None
-                    and route.if_else is not None
-                    and first.request_id in runner.model_state.full_gate_requests
-                    and not plan.scheduled_new_reqs
-                    and graphs.padded_decode_size(1) == 1
-                    and 1 in graphs.compact_full_sizes
-                ):
-                    if first.depth:
-                        prior = runner._loop_states.get(first.request_id, {}).get(first.token_start)
-                        if prior is not None and prior.token is not None:
-                            payload = route
-                    elif not first.last_core and len(runner.req_states.req_id_to_index) == 1:
-                        payload = route
-                result.append(ExecutionGroup(tuple(spans), merged=mixed, payload=payload))
+                result.append(
+                    ExecutionGroup(tuple(spans), merged=mixed, payload=route if mixed else None)
+                )
         return result
 
     @staticmethod
@@ -170,9 +169,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             return hidden
 
         spans = step.ordered
-        if len(spans) == 1 and step.model_payload is not None:
-            if positions.numel() == 1:
-                return self._singleton_token(step, input_ids, positions)
+        if isinstance(step.model_payload, DecodeTokenBatch):
+            if positions.numel() == len(spans):
+                return step.model_payload.run(self, step, input_ids, positions)
             step.model_payload = None
         depth = spans[0].depth
         sizes = [span.token_count for span in spans]
@@ -322,84 +321,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             finally:
                 ctx.slot_mapping = slots
         return hidden
-
-    def _singleton_token(self, step, input_ids, positions):
-        (span,) = step.ordered
-        states = step.state.setdefault(span.request_id, {})
-        if span.depth:
-            token = states.pop(span.token_start).token
-        else:
-            hidden = self.model.embed_input_ids(input_ids)
-            limits = torch.tensor([span.exit_threshold, span.min_loops], dtype=torch.float32).to(
-                hidden.device, non_blocking=True
-            )
-            if_else = step.model_payload.if_else
-            outputs, masses, cdf = step.graphs.run(
-                ("singleton_token",),
-                step,
-                lambda x, pos, lim: self._run_gated_token(x, pos, lim, if_else),
-                hidden,
-                positions,
-                limits,
-                stack_input_blocks=1,
-                stack_output_blocks=0,
-                positions_index=1,
-            )
-            # Admission established a full-depth ceiling. Read the gate decisions
-            # once and return each committed depth through its scheduler receipt.
-            threshold = float(np.float32(span.exit_threshold))
-            exit_depth = next(
-                (
-                    i
-                    for i, p in enumerate(cdf.tolist())
-                    if i + 1 >= span.min_loops and p >= threshold
-                ),
-                self.config.total_ut_steps - 1,
-            )
-            token = _OuroToken(outputs.clone(), masses.clone(), exit_depth)
-        hidden = token.hidden[span.depth]
-        if span.last_core or span.depth == token.exit_depth:
-            step.exit_depths[span.request_id] = span.depth
-            if span.depth + 1 < self.config.total_ut_steps:
-                name = self.model.layers[0].self_attn.attn.layer_name
-                step.model_payload.stage_exit_slots(
-                    get_forward_context().slot_mapping[name], span.depth
-                )
-        else:
-            # If the next plan batches this row with other requests, the ordinary
-            # path consumes exactly this depth's hidden state and survival mass.
-            states[span.token_start] = _OuroState(
-                hidden, token.masses[span.depth : span.depth + 1], token
-            )
-        return hidden
-
-    def _run_gated_token(self, hidden, positions, limits, if_else):
-        outputs, masses = [], []
-        mass = hidden.new_ones(1, dtype=torch.float32)
-        steps = self.config.total_ut_steps
-        for depth in range(steps):
-
-            def advance(x, previous, depth=depth):
-                x, _ = self._run_pass(positions, x, depth, capture_kv=False)
-                if depth + 1 == steps:
-                    # The CUDA conditional merges branch outputs in place.
-                    return x, previous.clone()
-                hazard = self.model.early_exit_gate(x).float().sigmoid().view(1)
-                return x, previous * (1.0 - hazard)
-
-            if depth == 0:
-                hidden, mass = advance(hidden, mass)
-            else:
-                keep = (~(1.0 - mass >= limits[0]) | (depth < limits[1])).reshape(())
-                if torch.cuda.is_current_stream_capturing():
-                    hidden, mass = if_else(keep, advance, lambda x, p: (x, p), (hidden, mass))
-                elif keep.item():
-                    hidden, mass = advance(hidden, mass)
-            outputs.append(hidden)
-            if depth + 1 < steps:
-                masses.append(mass)
-        survival = torch.cat(masses)
-        return torch.stack(outputs), survival, 1.0 - survival
 
     def _gate_exits(self, spans, hidden, sizes, prior, deferred=None):
         checked = [i for i, span in enumerate(spans) if span.check_exit and not span.last_core]

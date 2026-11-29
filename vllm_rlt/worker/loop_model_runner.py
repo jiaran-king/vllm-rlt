@@ -356,6 +356,8 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
             and step.op is LoopOp.CORE
             and getattr(self.model, "rlt_core_samples", False)
         ):
+            if getattr(step.model_payload, "samples_all", False):
+                return output, num_sampled, num_rejected
             mask = getattr(step.model_payload, "sample_mask", None)
             if mask is not None:
                 return output, num_sampled.masked_fill(~mask, 0), num_rejected

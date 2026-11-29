@@ -16,6 +16,8 @@ class LoopSchedulerOutput(SchedulerOutput):
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     step_id: int = 0
+    # All active requests can finish their current decode token before rescheduling.
+    finish_decode_batch: bool = False
 
     @classmethod
     def for_step(cls, op: LoopOp, spans: Iterable[LoopSpan]) -> "LoopSchedulerOutput":

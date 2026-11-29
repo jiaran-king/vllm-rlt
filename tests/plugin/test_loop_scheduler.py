@@ -117,6 +117,7 @@ def request(
     prompt=None,
     block_hasher=None,
     threshold=None,
+    max_loops=None,
     max_tokens=3,
     stop_token_ids=None,
 ):
@@ -129,6 +130,8 @@ def request(
         extra_args["rlt_target_loops"] = loops
     if threshold is not None:
         extra_args["rlt_exit_threshold"] = threshold
+    if max_loops is not None:
+        extra_args["rlt_max_loops"] = max_loops
     return LoopRequest(
         request_id=request_id,
         prompt_token_ids=prompt or [1, 2, 3],
@@ -153,6 +156,32 @@ def complete(scheduler, plan, token=42):
             sampled_token_ids=[[token] if span.sample else [] for span in plan.spans],
         ),
     )
+
+
+def test_decode_token_receipt_uses_committed_depth_and_request_limit(scheduler_factory):
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory(ouro=True)
+    for cap in (2, 4):
+        req = request("reused", max_tokens=2, threshold=0.35, max_loops=cap)
+        scheduler.add_request(req)
+        for _ in range(4):
+            prompt = scheduler.schedule()
+            assert prompt.spans[0].prefill and not prompt.finish_decode_batch
+            complete(scheduler, prompt)
+        plan = scheduler.schedule()
+        assert plan.finish_decode_batch is (cap == 4)
+        work = scheduler._states["reused"].spans[plan.spans[0].token_start]
+        depth = 2 if cap == 4 else 0
+        scheduler.update_from_output(
+            plan,
+            LoopModelRunnerOutput(
+                req_ids=["reused"],
+                sampled_token_ids=[[43]],
+                exit_depths=(depth,),
+            ),
+        )
+        assert work.completed_depth == depth and req.is_finished()
 
 
 def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(scheduler_factory):

@@ -65,6 +65,9 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         ordinary_tokens = not (
             self.wavefront_prefill or self.self_speculation or self.decode_pipeline
         )
+        self._worker_decode = (
+            ordinary_tokens and not self.layout.has_coda and not config.async_scheduling
+        )
         self.batch_decode_coda = options.batch_decode_coda and ordinary_tokens
         self.finish_decode_token = (
             options.boundary_policy == "lockstep" and ordinary_tokens and self.layout.has_coda
@@ -209,6 +212,18 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             work.budget_skipped_at = None
             advanced = self._on_submit(state, work, selected_op, span)
             submissions.append((state, work, span, advanced))
+        if self._worker_decode and selected_op is LoopOp.CORE:
+            output.finish_decode_batch = (
+                len(submissions) == len(self._states)
+                and not self._in_flight
+                and not output.scheduled_new_reqs
+                and all(
+                    not span.prefill
+                    and work.produces_token
+                    and work.depth_limit == self.layout.num_loops
+                    for _, work, span, _ in submissions
+                )
+            )
         if submissions:
             self._in_flight[output.step_id] = submissions
         output.total_num_scheduled_tokens = total
@@ -316,7 +331,17 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
 
             assert op is not None
             if op is LoopOp.CORE:
-                work.completed_depth = span.depth
+                receipt = exit_depths[index] if exit_depths else None
+                if (
+                    receipt is not None
+                    and receipt != span.depth
+                    and not (
+                        scheduler_output.finish_decode_batch
+                        and span.depth < receipt < work.depth_limit
+                    )
+                ):
+                    raise RuntimeError("rlt exit depth exceeds the submitted CORE work")
+                work.completed_depth = span.depth if receipt is None else receipt
             if advanced:
                 # Async submission already advanced this nonterminal ordinary op.
                 continue

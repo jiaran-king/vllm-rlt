@@ -136,6 +136,7 @@ class _OuroDecodeKV:
     pointers: torch.Tensor
     sampler: object | None = None
     if_else: object | None = None
+    depths_cpu: torch.Tensor | None = None
 
     @classmethod
     def bind(cls, layers):

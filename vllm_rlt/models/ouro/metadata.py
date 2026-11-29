@@ -9,7 +9,7 @@ from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_rlt.core.loop import LoopOp
-from vllm_rlt.core.request import LoopRequestParams
+from vllm_rlt.models.ouro.decode import DecodeTokenBatch
 from vllm_rlt.models.ouro.kv import _OuroDecodeKV, _OuroExitKV
 from vllm_rlt.worker.loop_state import LoopExecution, loop_execution, ordinary_capture_steps
 
@@ -17,7 +17,7 @@ from vllm_rlt.worker.loop_state import LoopExecution, loop_execution, ordinary_c
 class _OuroModelState(DefaultModelState):
     @staticmethod
     def is_compact_variant(variant):
-        return variant in (("decode_by_row",), ("singleton_token",))
+        return variant[0] in ("decode_by_row", "decode_token")
 
     def prepare_capture(self, runner, graphs):
         self.decode_kv = None
@@ -53,6 +53,9 @@ class _OuroModelState(DefaultModelState):
                             raise
                     else:
                         self.decode_kv.if_else = if_else_node
+                        self.decode_kv.depths_cpu = torch.empty(
+                            runner.max_num_reqs, dtype=torch.int32, pin_memory=True
+                        )
 
     def release_profile_capture(self):
         self.decode_kv = None
@@ -70,12 +73,16 @@ class _OuroModelState(DefaultModelState):
         yield from ordinary_capture_steps(rows, depth, graphs, boundaries=False)
         if self.decode_kv is None or rows[0].prefill:
             return
+        if self.decode_kv.if_else is not None and len(rows) <= 32:
+            token_rows = tuple(
+                replace(row, exit_threshold=0.5, min_loops=depth - 1) for row in rows
+            )
+            token_step = LoopExecution(LoopOp.CORE, token_rows, {}, {}, graphs)
+            token_step.ordered = token_rows
+            token_step.model_payload = DecodeTokenBatch(self.decode_kv)
+            yield token_step
         if len(rows) == 1:
-            if self.decode_kv.if_else is None:
-                return
-            # Exercise every conditional body in the eager warmup. The real
-            # request supplies both its threshold and minimum on each replay.
-            rows = (replace(rows[0], exit_threshold=0.5, min_loops=depth),)
+            return
         step = LoopExecution(LoopOp.CORE, tuple(rows), {}, {}, graphs)
         step.ordered = step.spans
         step.model_payload = self.decode_kv
@@ -100,26 +107,6 @@ class _OuroModelState(DefaultModelState):
         model.rlt_graph_warmup = self.batched_attention
         self._split_workspace = {}
         self.decode_kv = None
-        self.full_gate_requests = set()
-
-    def add_request(self, req_index, new_req_data):
-        super().add_request(req_index, new_req_data)
-        if self.decode_kv is None or self.decode_kv.if_else is None:
-            return
-        sampling = new_req_data.sampling_params
-        params = LoopRequestParams.from_extra_args(sampling.extra_args if sampling else None)
-        steps = self.model.config.total_ut_steps
-        if (
-            params.exit_threshold is not None
-            and 0.0 < params.exit_threshold < 1.0
-            and (params.min_loops or 1) < steps
-            and params.max_loops in (None, steps)
-        ):
-            self.full_gate_requests.add(new_req_data.req_id)
-
-    def remove_request(self, req_id):
-        self.full_gate_requests.discard(req_id)
-        super().remove_request(req_id)
 
     def _preserve_decode_reduction(self, metadata):
         # Triton uses split-KV at one request, but switches to its 2D reduction

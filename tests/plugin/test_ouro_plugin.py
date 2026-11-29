@@ -425,98 +425,58 @@ def test_mixed_depth_gate_starts_new_rows_with_unit_remaining_mass():
     assert [bool(step.state[str(i)]) for i in range(3)] == [False, True, True]
 
 
-def test_singleton_token_graph_preserves_gate_rounding_and_skips_later_passes(monkeypatch):
+@pytest.mark.parametrize("singleton", [True, False])
+def test_token_graph_preserves_exit_rows_and_gate_rounding(monkeypatch, singleton):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro import model as ouro
+    from vllm_rlt.models.ouro import decode
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
 
-    model = object.__new__(ouro.LoopOuroForCausalLM)
+    model = object.__new__(LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4)
     model.model = SimpleNamespace(
-        embed_input_ids=lambda x: x.float().view(1, 1),
-        early_exit_gate=torch.zeros_like,
+        embed_input_ids=lambda ids: ids.float().view(-1, 1),
+        early_exit_gate=lambda h: torch.where(h < 10, 0.0, -10.0),
         layers=[SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name="kv")))],
     )
-    passes = []
+    ids = torch.tensor([3] if singleton else [3, 16])
+    spans = tuple(
+        LoopSpan(str(i), 9, 1, 0, exit_threshold=0.75000001, min_loops=2) for i in ids.tolist()
+    )
+    written, passes = [], []
 
-    def run_pass(pos, x, d, *, capture_kv):
-        passes.append(d)
-        return x + 1, ()
+    def run_pass(pos, hidden, depth, *, capture_kv):
+        passes.append(depth)
+        return hidden + 1, ()
 
     model._run_pass = run_pass
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    slots = torch.tensor([9])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    slots = torch.arange(len(spans))
     monkeypatch.setattr(
-        ouro, "get_forward_context", lambda: SimpleNamespace(slot_mapping={"kv": slots})
+        decode, "get_forward_context", lambda: SimpleNamespace(slot_mapping={"kv": slots})
     )
-    fills = []
-    route = SimpleNamespace(
-        if_else=None, stage_exit_slots=lambda s, d: fills.append((s.tolist(), d))
+    kv = SimpleNamespace(
+        if_else=lambda pred, yes, no, args: (yes if pred.item() else no)(*args),
+        depths_cpu=torch.empty(len(spans), dtype=torch.int32),
+        stage_exit_slots=lambda loc, depth, tags: written.append((loc.tolist(), tags.tolist())),
     )
-    captures = []
-
-    def replay(variant, step, fn, *args, **kw):
-        captures.append(fn(*args))
-        return captures[-1]
-
-    graphs = SimpleNamespace(run=replay)
-    state = {}
-    span = LoopSpan("r", 9, 1, 0, exit_threshold=0.75000001, min_loops=2)
-    for d in (0, 1):
-        step = LoopExecution(
-            LoopOp.CORE,
-            (replace(span, depth=d),),
-            state,
-            {},
-            graphs,
-        )
-        step.ordered, step.model_payload = step.spans, route
-        token = loop_execution.set(step)
-        try:
-            value = model(torch.tensor([5]), torch.tensor([9]))
-        finally:
-            loop_execution.reset(token)
-        assert value.item() == 6 + d
-        if d == 0:
-            assert not step.exit_depths and state["r"][9].remaining.item() == 0.5
-            captures[0][0].zero_()
-            captures[0][1].zero_()
-        else:
-            assert step.exit_depths == {"r": 1} and not state["r"]
-    assert fills == [([9], 1)]
-    assert passes == [0, 1] and len(captures) == 1
-
-
-def test_singleton_token_graph_respects_request_caps_and_slot_reuse(monkeypatch):
-    pytest.importorskip("vllm")
-    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-    from vllm_rlt.models.ouro.metadata import _OuroModelState
-    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
-
-    monkeypatch.setattr(DefaultModelState, "add_request", lambda *_: None)
-    monkeypatch.setattr(DefaultModelState, "remove_request", lambda *_: None)
-    state = object.__new__(_OuroModelState)
-    state.model = SimpleNamespace(config=SimpleNamespace(total_ut_steps=4))
-    state.decode_kv = SimpleNamespace(if_else=object())
-    state.batched_attention, state.full_gate_requests = True, set()
-    runner = SimpleNamespace(
-        model_state=state,
-        req_states=SimpleNamespace(req_id_to_index={"r": 0}),
-        _loop_graphs=SimpleNamespace(padded_decode_size=lambda n: n, compact_full_sizes=(1,)),
-    )
-    for minimum, maximum, eligible in ((1, None, True), (1, 2, False), (4, 4, False), (1, 4, True)):
-        options = {"rlt_exit_threshold": 0.35, "rlt_min_loops": minimum, "rlt_max_loops": maximum}
-        request = SimpleNamespace(req_id="r", sampling_params=SimpleNamespace(extra_args=options))
-        state.add_request(0, request)
-        span = LoopSpan("r", 9, 1, 0, exit_threshold=0.35, min_loops=minimum)
-        plan = SimpleNamespace(spans=(span,), scheduled_new_reqs=[])
-        (group,) = LoopOuroForCausalLM.execution_groups(runner, plan)
-        assert (group.payload is state.decode_kv) == eligible
-        plan.scheduled_new_reqs = [request]
-        assert LoopOuroForCausalLM.execution_groups(runner, plan)[0].payload is None
-        state.remove_request("r")
-        assert not state.full_gate_requests
+    graphs = SimpleNamespace(run=lambda variant, step, fn, *args, **kwargs: fn(*args))
+    step = LoopExecution(LoopOp.CORE, spans, {}, {}, graphs)
+    step.ordered, step.model_payload = spans, decode.DecodeTokenBatch(kv)
+    token = loop_execution.set(step)
+    try:
+        output = model(ids, torch.full_like(ids, 9))
+    finally:
+        loop_execution.reset(token)
+    step.model_payload.resolve_samples(step, None)
+    expected = [1] if singleton else [1, 3]
+    assert list(step.exit_depths.values()) == expected
+    assert output.flatten().tolist() == [
+        n + d + 1 for n, d in zip(ids.tolist(), expected, strict=True)
+    ]
+    assert passes == list(range(max(expected) + 1))
+    assert written == [(slots.tolist(), [d + 4 for d in expected])]
+    assert step.state == {}
 
 
 def test_ragged_prefill_capture_preserves_projection_splits_and_whole_prompt_buckets():
