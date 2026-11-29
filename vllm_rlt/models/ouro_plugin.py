@@ -2,9 +2,11 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from itertools import groupby
 
 import torch
 from torch import nn
+from vllm import envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
@@ -183,23 +185,29 @@ class _OuroLayer(LlamaDecoderLayer):
         query, key = attention.rotary_emb(positions, query, key)
         return query, key, value
 
-    def _finish(self, hidden, attention_output, prefill_sizes):
-        projected = self._linear(self.self_attn.o_proj, attention_output, prefill_sizes)
+    def _finish(self, hidden, attention_output, prefill_sizes, projection_sizes):
+        projected = self._linear(self.self_attn.o_proj, attention_output, projection_sizes)
         hidden = hidden + self.input_layernorm_2(projected)
         normalized = self.post_attention_layernorm(hidden)
-        mlp = (
-            torch.cat([self.mlp(row) for row in normalized.split(prefill_sizes)])
-            if prefill_sizes
-            else self.mlp(normalized)
-        )
+        if projection_sizes != prefill_sizes:
+            up = self._linear(self.mlp.gate_up_proj, normalized, projection_sizes)
+            mlp = self._linear(self.mlp.down_proj, self.mlp.act_fn(up), prefill_sizes)
+        elif prefill_sizes:
+            mlp = torch.cat([self.mlp(row) for row in normalized.split(prefill_sizes)])
+        else:
+            mlp = self.mlp(normalized)
         return hidden + self.post_attention_layernorm_2(mlp)
 
     def _cache(self, depth):
         return self.pass_caches[depth - 1] if depth else self.self_attn.attn
 
-    def forward(self, positions, hidden, depth, prefill_sizes=()):
-        query, key, value = self._project(positions, hidden, prefill_sizes)
-        hidden = self._finish(hidden, self._cache(depth)(query, key, value), prefill_sizes)
+    def forward(self, positions, hidden, depth, prefill_sizes=(), projection_sizes=None):
+        if projection_sizes is None:
+            projection_sizes = prefill_sizes
+        query, key, value = self._project(positions, hidden, projection_sizes)
+        hidden = self._finish(
+            hidden, self._cache(depth)(query, key, value), prefill_sizes, projection_sizes
+        )
         return hidden, key, value
 
 
@@ -300,7 +308,7 @@ class _OuroDecodeKV:
             out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
             owner.impl.do_kv_cache_update(owner, k, v, cache, routed_slots)
             owner.impl.forward(owner, q, k, v, cache, routed, output=out)
-            hidden = layer._finish(hidden, out.view_as(query), ())
+            hidden = layer._finish(hidden, out.view_as(query), (), ())
         # A request cannot consume its next token before this CORE receipt. Stage
         # potential exits now. A continuing pass overwrites its own native slot
         # before reading attention, exactly as it would after a deferred copy.
@@ -376,6 +384,17 @@ class _OuroModelState(DefaultModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         model._exit_kv = _OuroExitKV.bind(vllm_config, model, device)
         self.batched_attention = model._exit_kv is not None
+        model._batch_prompt_projections = (
+            self.batched_attention
+            and getattr(model.config, "hidden_size", None) == 2048
+            and model.config.intermediate_size == 5632
+            and model.config.num_attention_heads == model.config.num_key_value_heads == 16
+            and getattr(model.config, "head_dim", None) == 128
+            and vllm_config.quant_config is None
+            and vllm_config.lora_config is None
+            and not envs.VLLM_BATCH_INVARIANT
+            and torch.cuda.get_device_name(device) == "NVIDIA H20-3e"
+        )
         # Unqualified singleton requests use their native, unpadded attention geometry.
         model.rlt_graph_warmup = self.batched_attention
         self._split_workspace = {}
@@ -543,6 +562,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             self._prefill_layouts[total] = tuple(shape)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
         self._exit_kv = None
+        self._batch_prompt_projections = False
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         step = loop_execution.get()
@@ -746,8 +766,20 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
 
     def _run_pass(self, positions, hidden, depth, *, capture_kv, prefill_sizes=()):
         kv = []
+        projection_sizes = prefill_sizes
+        # For 128-row prompts on H20-3e the 2048-input projections retain their
+        # native BF16 reduction at these batch widths. The 5632-input down
+        # projection uses split-K and must keep its per-prompt row count.
+        if 1 < len(prefill_sizes) <= 32 and self._batch_prompt_projections:
+            widths = []
+            for full_prompt, consecutive in groupby(prefill_sizes, key=lambda n: n == 128):
+                if full_prompt:
+                    widths.append(sum(consecutive))
+                else:
+                    widths.extend(consecutive)
+            projection_sizes = tuple(widths) if len(widths) > 1 else ()
         for layer in self.model.layers:
-            hidden, key, value = layer(positions, hidden, depth, prefill_sizes)
+            hidden, key, value = layer(positions, hidden, depth, prefill_sizes, projection_sizes)
             if capture_kv:
                 kv.append((key, value))
         return self.model.norm(hidden), kv

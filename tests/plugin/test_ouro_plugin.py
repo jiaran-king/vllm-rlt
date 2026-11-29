@@ -135,6 +135,47 @@ def test_batched_prefill_uses_each_prompts_dense_projection_shape(device):
     assert torch.equal(actual, reference)
 
 
+def test_batched_gate_up_keeps_each_down_projection_at_its_original_width():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroLayer
+
+    layer = object.__new__(_OuroLayer)
+    torch.nn.Module.__init__(layer)
+    calls = []
+
+    def projection(name):
+        def apply(x):
+            calls.append((name, len(x)))
+            return x, None
+
+        return apply
+
+    layer.self_attn = SimpleNamespace(o_proj=projection("out"))
+    layer.input_layernorm_2 = layer.post_attention_layernorm = torch.nn.Identity()
+    layer.post_attention_layernorm_2 = torch.nn.Identity()
+    layer.mlp = SimpleNamespace(
+        gate_up_proj=projection("up"), act_fn=torch.nn.Identity(), down_proj=projection("down")
+    )
+    layer._project = lambda pos, x, sizes: (x, x, x)
+    layer._cache = lambda depth: lambda q, k, v: q
+    model = object.__new__(LoopOuroForCausalLM)
+    torch.nn.Module.__init__(model)
+    model._batch_prompt_projections = True
+    model.model = SimpleNamespace(layers=[layer], norm=torch.nn.Identity())
+    hidden = torch.arange(263).unsqueeze(1)
+    result, _ = model._run_pass(None, hidden, 0, capture_kv=False, prefill_sizes=(7, 128, 128))
+    assert torch.equal(result, 4 * hidden)
+    assert calls == [
+        ("out", 7),
+        ("out", 256),
+        ("up", 7),
+        ("up", 256),
+        ("down", 7),
+        ("down", 128),
+        ("down", 128),
+    ]
+
+
 def test_ouro_metadata_reuse_tracks_prepared_inputs_and_tables(monkeypatch):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
