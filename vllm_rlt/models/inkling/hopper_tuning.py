@@ -2,6 +2,7 @@
 
 import json
 
+import torch
 from vllm import envs
 from vllm.utils.math_utils import cdiv
 
@@ -114,6 +115,57 @@ def _h20_ranges(tuning, ranges, num_experts, topk, *, nvfp4):
     return result
 
 
+def _supports_nvfp4_pipeline(humming):
+    try:
+        from humming.config import TuningConfig
+    except ImportError:
+        return False
+    fields = getattr(TuningConfig, "__dataclass_fields__", {})
+    if not {"use_warp_spec", "use_tma", "use_tma_bs2"} <= fields.keys():
+        return False
+    return torch.cuda.get_device_name(humming.locks.device) == "NVIDIA H20-3e" and all(
+        getattr(c, "sm_version", None) == 90
+        and getattr(getattr(c, "a_dtype", None), "dtype_str", None) == "bfloat16"
+        and getattr(getattr(c, "b_dtype", None), "dtype_str", None) == "float4e2m1"
+        for c in humming.configs.values()
+    )
+
+
+def _nvfp4_pipeline(config, lo, hi, num_experts, topk, width):
+    block, warp = config["block_shape"], config["warp_shape"]
+    m, n, k = block
+    if (
+        config["mma_type"] != "wgmma"
+        or config["use_stream_k"]
+        or config["use_f16_accum"]
+        or k != 64
+        or tuple(warp) != (m, 32, k)
+        or config.get("num_sms") != 78
+        or config.get("num_stages") != 4
+        or config.get("use_tma_a") is not False
+        or config.get("use_tma_c") is not False
+    ):
+        return config
+    if hi == topk and (m, n) == (8, 128) and config.get("num_ctas_per_sm") == 2:
+        # Eight distinct experts each need one M tile. Size the persistent grid
+        # for exactly their 144 output tiles and prefetch a fifth weight stage.
+        tiles = topk * cdiv(width, n)
+        return {**config, "num_sms": cdiv(tiles, 4), "num_ctas_per_sm": 4, "num_stages": 5}
+    if (
+        lo < num_experts
+        or hi > 1024 * topk
+        or m not in (16, 24, 32)
+        or n != 256
+        or config.get("num_ctas_per_sm") != 3
+    ):
+        return config
+    # A producer warpgroup stages packed weights while the consumers dequantize
+    # and issue the same BF16 WGMMA sequence. Indexed A and C stay indirect.
+    if m <= 24:
+        return {**config, "use_warp_spec": True, "use_tma": True, "use_tma_bs2": False}
+    return {**config, "use_warp_spec": True}
+
+
 def tune_humming_experts(experts, *, h20):
     humming = getattr(experts, "humming", None)
     if envs.VLLM_BATCH_INVARIANT or humming is None:
@@ -131,12 +183,19 @@ def tune_humming_experts(experts, *, h20):
         and humming.num_experts == 128
         and experts.shapes == ((2304, 2304), (2304, 1152))
     )
+    pipeline = tune_indexed and experts.nvfp4 and _supports_nvfp4_pipeline(humming)
     for name, tuning in humming.tunings.items():
         ranges = _hopper_ranges(humming, name, tuning)
         if tune_indexed:
             ranges = _h20_ranges(
                 tuning, ranges, humming.num_experts, experts.topk, nvfp4=experts.nvfp4
             )
+        if pipeline:
+            width = humming.configs[name].shape_n
+            ranges = [
+                (lo, hi, _nvfp4_pipeline(config, lo, hi, humming.num_experts, experts.topk, width))
+                for lo, hi, config in ranges
+            ]
         # The sorter and GEMM consume different representations of the same M tile.
         humming.tunings[name] = ranges
         humming.tuning_strs[name] = json.dumps(ranges)

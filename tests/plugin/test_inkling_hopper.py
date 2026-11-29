@@ -50,6 +50,40 @@ def test_mxfp8_h20_schedule_selects_the_measured_bands_only():
         assert next(c for lo, hi, c in ranges if lo < 8 * tokens <= hi) is want
 
 
+def test_nvfp4_pipeline_keeps_indexed_gathers_and_the_bf16_accumulation_order():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling.hopper_tuning import _nvfp4_pipeline
+
+    decode = dict(
+        block_shape=(16, 256, 64),
+        warp_shape=(16, 32, 64),
+        mma_type="wgmma",
+        use_stream_k=False,
+        use_f16_accum=False,
+        num_ctas_per_sm=3,
+        num_sms=78,
+        num_stages=4,
+        use_tma_a=False,
+        use_tma_c=False,
+    )
+    assert _nvfp4_pipeline(decode, 128, 512, 128, 8, 2304) == {
+        **decode,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "use_tma_bs2": False,
+    }
+    prefill = {**decode, "block_shape": (32, 256, 64), "warp_shape": (32, 32, 64)}
+    assert _nvfp4_pipeline(prefill, 4096, 8192, 128, 8, 2304) == {**prefill, "use_warp_spec": True}
+    for change in (
+        {"use_stream_k": True},
+        {"use_f16_accum": True},
+        {"warp_shape": (16, 32, 32)},
+        {"use_tma_a": True},
+    ):
+        other = {**decode, **change}
+        assert _nvfp4_pipeline(other, 128, 512, 128, 8, 2304) is other
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("tokens", [1, 31, 64, 192, 1024])
 def test_rank64_blend_preserves_both_controller_roundings(hopper, tokens):
@@ -140,6 +174,7 @@ def test_indexed_humming_projections_are_bitwise_exact_across_row_tiles(hopper):
     tune_humming_experts(experts, h20=True)
     after = dict(backend.tunings)
     for rows, expected in (
+        (8, (8, 128, 5 if torch.cuda.get_device_name() == "NVIDIA H20-3e" else 4)),
         (16, (8, 128, 5)),
         (256, (16, 256, 4)),
         (64 * 8, (16, 256, 4)),
@@ -149,10 +184,17 @@ def test_indexed_humming_projections_are_bitwise_exact_across_row_tiles(hopper):
         for ranges in after.values():
             config = next(c for lo, hi, c in ranges if lo < rows <= hi)
             assert (*config["block_shape"][:2], config["num_stages"]) == expected
-    for tokens in (2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 128, 192, 256, 384, 512, 768, 1024):
+            if torch.cuda.get_device_name() == "NVIDIA H20-3e":
+                if rows == 8:
+                    assert config["num_sms"] * config["num_ctas_per_sm"] == 144
+                assert config.get("use_warp_spec", False) == (rows >= 256)
+                assert config.get("use_tma", False) == (256 <= rows <= 4096)
+    for tokens in (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 128, 192, 256, 384, 512, 768, 1024):
         # A hot subset and a padded last token exercise sorting and both tails.
         ids = torch.randint(32, (tokens, 8), device="cuda", dtype=torch.int32, generator=hopper)
-        ids[-1].fill_(-1)
+        if tokens > 1:
+            ids[-1].fill_(-1)
+        valid = ids.reshape(-1) >= 0
         rows = ids.numel()
         for name, (_, k) in zip(("w13", "w2"), shapes, strict=True):
             topk = 8 if name == "w13" else 1
@@ -166,7 +208,7 @@ def test_indexed_humming_projections_are_bitwise_exact_across_row_tiles(hopper):
                 alignment = moe_align_block_size(
                     ids, backend._block_m(name, rows), 128, ignore_invalid_experts=True
                 )
-                outputs.append(backend._gemm(name, x, rows, alignment, topk, rows)[:-8])
+                outputs.append(backend._gemm(name, x, rows, alignment, topk, rows)[valid])
             assert torch.isfinite(outputs[0]).all()
             assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))
 
