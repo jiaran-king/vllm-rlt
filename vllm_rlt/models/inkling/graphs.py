@@ -173,6 +173,14 @@ class InklingGraphState:
                 )
         return batch_req_state, batch_desc
 
+    def invalidate_input_storage(self, graphs):
+        if self.compact_kv is not None:
+            self.compact_kv = None
+            graphs.compact_full_sizes = ()
+            for key in tuple(graphs.entries):
+                if key[0] is CUDAGraphMode.FULL and key[1][0] == "compact_full":
+                    del graphs.entries[key]
+
     def release_profile_capture(self):
         self.compact_kv = None
 

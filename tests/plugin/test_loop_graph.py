@@ -243,6 +243,8 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(monkeyp
     runner.model = object()
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
     runner.dcp_size = 1
+    runner.input_buffers = object()
+    runner.block_tables = SimpleNamespace(slot_mappings=object())
     runner.req_states = SimpleNamespace(num_computed_tokens_np=[8, 0])
     batch = SimpleNamespace(
         req_ids=["decode", "prefill"],
@@ -429,6 +431,8 @@ def test_piecewise_pads_only_the_physical_token_count(monkeypatch):
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     runner._loop_graphs = object.__new__(LoopCudaGraphs)
     runner._loop_graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    runner.input_buffers = runner.req_states = object()
+    runner.block_tables = SimpleNamespace(slot_mappings=object())
     runner._loop_graphs.piecewise_sizes = (8, 16, 32)
     monkeypatch.setattr(
         runner, "_input_rows", lambda *args: (("a", 0, 8, 1, False), ("b", 1, 0, 14, True))
@@ -1203,6 +1207,8 @@ def test_compact_reuses_physical_batch_after_unpacking_live_rows(monkeypatch):
 
     runner = object.__new__(LoopModelRunner)
     runner.model_state = InklingGraphState()
+    runner.input_buffers = runner.req_states = object()
+    runner.block_tables = SimpleNamespace(slot_mappings=object())
     runner._loop_graphs = SimpleNamespace(padded_compact_size=lambda n: 4)
     descriptor = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 4, None)
     rows = (("a", 0, 3, 1, False), ("b", 1, 2, 1, False))
@@ -1358,6 +1364,17 @@ def test_compact_decode_gather_reuses_views_and_clears_dirty_rows(monkeypatch):
     assert calls[0][1][7] is runner.req_states.num_computed_tokens.gpu
     assert calls[0][2]["MASK_SLIDING_WINDOW"] and tables._num_dirty_rows == 2
     assert a[1].shape == (2, 4)
+    old_slots = tables.slot_mappings
+    tables.slot_mappings = torch.zeros_like(old_slots)
+    _, new_slots = runner._gather_compact_decode_tables(batch)
+    new_slots.fill_(27)
+    assert (tables.slot_mappings[:, :4] == 27).all() and not (old_slots == 27).any()
+    new_table = torch.zeros_like(counts)
+    tables.input_block_table_ptrs = object()
+    tables.input_block_tables = (new_table, counts.clone())
+    new_tables, _ = runner._gather_compact_decode_tables(batch)
+    new_tables[0].fill_(51)
+    assert (new_table[:4] == 51).all() and not (counts == 51).any()
 
 
 def test_singleton_capture_does_not_bind_compact_kv():

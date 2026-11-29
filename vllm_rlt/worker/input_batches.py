@@ -90,7 +90,37 @@ class _DecodeCohort:
 
 
 class LoopInputBatches:
+    _input_owners = None
+    _ordinary_inputs = None
+
+    def _bind_input_storage(self):
+        tables = self.block_tables
+        pointers = getattr(tables, "input_block_table_ptrs", None)
+        slots = tables.slot_mappings
+        previous = self._input_owners
+        if previous is not None:
+            same_graph_storage = (
+                previous[0] is self.input_buffers
+                and previous[2] is tables
+                and previous[3] is pointers
+                and previous[4] is slots
+            )
+            if same_graph_storage and previous[1] is self.req_states:
+                return
+            self._clear_prepared_batch()
+            self._decode_cohorts.clear()
+            if self._ordinary_inputs is not None:
+                self._ordinary_inputs = OrdinaryInputBuilder(
+                    self.input_buffers, self.req_states, tables
+                )
+            if not same_graph_storage and self._loop_graphs is not None:
+                invalidate = getattr(self.model_state, "invalidate_input_storage", None)
+                if invalidate is not None:
+                    invalidate(self._loop_graphs)
+        self._input_owners = self.input_buffers, self.req_states, tables, pointers, slots
+
     def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
+        self._bind_input_storage()
         step = loop_execution.get()
         if step is not None and step.compact_core:
             batch_req_state, batch_desc = self.model_state.prepare_compact_batch(
@@ -171,7 +201,7 @@ class LoopInputBatches:
             and self.model_state.num_new_sampled_tokens_per_step == 1
             and self._ordinary_input_spans(rows, batch_req_state)
         ):
-            builder = getattr(self, "_ordinary_inputs", None)
+            builder = self._ordinary_inputs
             if builder is None:
                 builder = self._ordinary_inputs = OrdinaryInputBuilder(
                     self.input_buffers, self.req_states, self.block_tables
@@ -334,8 +364,12 @@ class LoopInputBatches:
             MASK_SLIDING_WINDOW=tables.has_sliding_window_groups,
             BLOCK_SIZE=1024,
         )
-        if getattr(self, "_compact_table_owner", None) is not tables.input_block_table_ptrs:
+        if (
+            getattr(self, "_compact_table_owner", None) is not tables.input_block_table_ptrs
+            or getattr(self, "_compact_slot_owner", None) is not tables.slot_mappings
+        ):
             self._compact_table_owner = tables.input_block_table_ptrs
+            self._compact_slot_owner = tables.slot_mappings
             self._compact_table_views = {}
         shape = rows, tokens
         views = self._compact_table_views.get(shape)

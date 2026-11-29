@@ -144,7 +144,7 @@ def test_ouro_metadata_reuse_tracks_prepared_inputs_and_tables(monkeypatch):
     from vllm_rlt.worker.loop_state import PreparedBatch
 
     model_state = object.__new__(_OuroModelState)
-    model_state._sm90 = False
+    model_state.batched_attention = False
     batch, tables, slots = object(), (object(),), object()
     step = LoopExecution(LoopOp.CORE, (), {}, {})
     step.prepared_batch = PreparedBatch(
@@ -376,3 +376,68 @@ def test_mixed_depth_gate_starts_new_rows_with_unit_remaining_mass():
     )
     assert step.exit_depths == {"0": 2}
     assert [bool(step.state[str(i)]) for i in range(3)] == [False, True, True]
+
+
+def test_unit_query_prompt_tail_has_its_own_attention_group():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
+
+    state = SimpleNamespace(batched_attention=True, decode_kv=None)
+    runner = SimpleNamespace(model_state=state, _loop_graphs=None)
+    spans = (
+        LoopSpan("tail", 512, 1, 1, prefill=True),
+        LoopSpan("long", 0, 128, 1, prefill=True),
+        LoopSpan("also-long", 0, 64, 1, prefill=True),
+        LoopSpan("decode", 90, 1, 1),
+    )
+    groups = LoopOuroForCausalLM.execution_groups(runner, SimpleNamespace(spans=spans))
+    assert [g.spans for g in groups] == [spans[:1], spans[1:3], spans[3:]]
+
+
+@pytest.mark.parametrize("mismatch", [None, "backend", "cpu", "arch", "rank", "dtype", "cache"])
+def test_ouro_batching_follows_loaded_attention_and_device(monkeypatch, mismatch):
+    pytest.importorskip("vllm")
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroModelState
+
+    monkeypatch.setattr(DefaultModelState, "__init__", lambda *_: None)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _: (8, 0) if mismatch == "arch" else (9, 0)
+    )
+    impl = object.__new__(TritonAttentionImpl)
+    owners = [
+        SimpleNamespace(impl=impl, kv_cache_torch_dtype=torch.bfloat16),
+        SimpleNamespace(
+            impl=object() if mismatch == "backend" else impl,
+            kv_cache_torch_dtype=torch.float16 if mismatch == "cache" else torch.bfloat16,
+        ),
+    ]
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=[SimpleNamespace(_cache=owners.__getitem__)]),
+        config=SimpleNamespace(total_ut_steps=2),
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size_across_dp=2 if mismatch == "rank" else 1),
+        model_config=SimpleNamespace(
+            dtype=torch.float16 if mismatch == "dtype" else torch.bfloat16
+        ),
+    )
+    state = _OuroModelState(
+        config, model, None, torch.device("cpu" if mismatch == "cpu" else "cuda")
+    )
+    graphs = SimpleNamespace(padded_decode_size=lambda n: n, compact_full_sizes=(3,))
+    runner = SimpleNamespace(model_state=state, _loop_graphs=graphs)
+    spans = tuple(LoopSpan(str(i), 8, 1, depth) for i, depth in enumerate((0, 1, 0)))
+    plan = SimpleNamespace(spans=spans)
+    groups = LoopOuroForCausalLM.execution_groups(runner, plan)
+    if mismatch is not None:
+        assert [g.spans for g in groups] == [(s,) for s in spans]
+        assert not model.rlt_graph_warmup and model._exit_kv is None
+    else:
+        assert model.rlt_graph_warmup and model._exit_kv.owners == tuple(owners)
+        assert [g.spans for g in groups] == [(spans[0], spans[2]), (spans[1],)]
+        state.decode_kv = object()
+        (mixed,) = LoopOuroForCausalLM.execution_groups(runner, plan)
+        assert mixed.merged and mixed.spans == spans and mixed.payload is state.decode_kv

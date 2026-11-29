@@ -88,6 +88,7 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
         if super().needs_cudagraph_capture():
             memory += super().capture_model(profile_only=profile_only)
         assert self._loop_graphs is not None
+        self._bind_input_storage()
         layout = LoopLayout.from_model_config(self.model_config)
         with freeze_gc_for_cudagraph_capture():
             torch.accelerator.empty_cache()

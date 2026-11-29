@@ -15,6 +15,7 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
     from vllm_rlt.models.inkling import metadata as inkling_metadata
+    from vllm_rlt.worker import input_batches
     from vllm_rlt.worker import loop_model_runner as runner_module
     from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
@@ -231,3 +232,50 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
     # MRv2 may also recycle a slot under the same request ID.
     moved, _ = prepare("a", [7, *five[1:]], 600)
     assert moved.idx_mapping is not batches[0].idx_mapping and len(builds) == 5
+
+    # Repeat exactly the adjacent batch as each MRv2 owner changes. Neither
+    # the prepared batch nor a returning cohort may bypass the new builder.
+    from copy import copy
+
+    def make_builder(new_buffers, new_reqs, new_tables):
+        def write(*args, **kwargs):
+            new_tables.slot_mappings.fill_(mark)
+            new_buffers.input_ids.fill_(mark)
+            return build(*args, **kwargs)
+
+        return SimpleNamespace(
+            buffers=new_buffers, requests=new_reqs, block_tables=new_tables, prepare=write
+        )
+
+    monkeypatch.setattr(input_batches, "OrdinaryInputBuilder", make_builder)
+    for mark, owner in enumerate(("slots", "tables", "buffers", "requests"), start=1):
+        old_buffers, old_slots = runner.input_buffers, runner.block_tables.slot_mappings
+        before = old_slots.clone()
+        if owner == "slots":
+            runner.block_tables.slot_mappings = torch.zeros_like(old_slots)
+        elif owner == "tables":
+            runner.block_tables = copy(runner.block_tables)
+            runner.block_tables.slot_mappings = torch.zeros_like(old_slots)
+        elif owner == "buffers":
+            runner.input_buffers = copy(old_buffers)
+            runner.input_buffers.input_ids = torch.zeros_like(old_buffers.input_ids)
+        else:
+            runner.req_states = copy(runner.req_states)
+        full = (CUDAGraphMode.FULL, ("compact_full", 3, 1), width)
+        ordinary = (CUDAGraphMode.FULL, ("core", 0), width)
+        runner._loop_graphs.entries = {full: object(), ordinary: object()}
+        runner._loop_graphs.compact_full_sizes = (width,)
+        model_state.compact_kv = object()
+        prev = moved
+        moved, _ = prepare("a", [7, *five[1:]], 600)
+        assert moved is not prev and len(runner._decode_cohorts) == 1
+        assert runner._ordinary_inputs.requests is runner.req_states
+        assert (runner.block_tables.slot_mappings == mark).all()
+        assert (runner.input_buffers.input_ids == mark).all()
+        if owner in ("slots", "tables"):
+            assert torch.equal(old_slots, before)
+        if owner == "buffers":
+            assert not (old_buffers.input_ids == mark).any()
+        if owner != "requests":
+            assert model_state.compact_kv is None and not runner._loop_graphs.compact_full_sizes
+            assert list(runner._loop_graphs.entries) == [ordinary]

@@ -77,6 +77,27 @@ class _OuroExitKV:
         self.binding = None
         self.pointers = None
 
+    @classmethod
+    def bind(cls, config, model, device):
+        if (
+            config.parallel_config.world_size_across_dp != 1
+            or config.model_config.dtype != torch.bfloat16
+            or device.type != "cuda"
+            or torch.cuda.get_device_capability(device) != (9, 0)
+        ):
+            return None
+        layers = model.model.layers
+        owners = tuple(
+            layer._cache(depth) for depth in range(model.config.total_ut_steps) for layer in layers
+        )
+        if not all(
+            isinstance(owner.impl, TritonAttentionImpl)
+            and owner.kv_cache_torch_dtype == torch.bfloat16
+            for owner in owners
+        ):
+            return None
+        return cls(owners, len(layers))
+
     def copy(self, depth, slots, rows, count):
         mapping = slots.get(self.owners[0].layer_name)
         if mapping is None or any(
@@ -311,7 +332,7 @@ class _OuroModelState(DefaultModelState):
     def prepare_capture(self, runner, graphs):
         self.decode_kv = None
         if (
-            self._sm90
+            self.batched_attention
             and graphs.mode.decode_mode() is CUDAGraphMode.FULL
             and runner._early_uva_release
             and runner.pcp_manager is None
@@ -319,7 +340,6 @@ class _OuroModelState(DefaultModelState):
             and len(runner.kv_cache_config.kv_cache_groups) == 1
             and len(runner.attn_groups[0]) == 1
             and runner.sampler is not None
-            and runner.get_model()._exit_kv is not None
             and runner.get_model().config.total_ut_steps > 1
         ):
             self.decode_kv = _OuroDecodeKV.bind(runner.get_model().model.layers)
@@ -339,7 +359,10 @@ class _OuroModelState(DefaultModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self._sm90 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
+        model._exit_kv = _OuroExitKV.bind(vllm_config, model, device)
+        self.batched_attention = model._exit_kv is not None
+        # Unqualified singleton requests use their native, unpadded attention geometry.
+        model.rlt_graph_warmup = self.batched_attention
         self._split_workspace = {}
         self.decode_kv = None
 
@@ -405,7 +428,7 @@ class _OuroModelState(DefaultModelState):
             ubatch_idx,
             model_specific_attn_metadata,
         )
-        if self._sm90:
+        if self.batched_attention:
             self._preserve_decode_reduction(metadata)
         if reuse:
             batch.metadata = metadata
@@ -432,12 +455,19 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     def execution_groups(runner, plan):
         # A decode row can select its native pass inside the shared layer stack.
         # Prefill still needs one depth and each prompt's own dense reduction shape.
+        if not runner.model_state.batched_attention:
+            return [ExecutionGroup((span,)) for span in plan.spans]
         groups = defaultdict(list)
         lanes = defaultdict(int)
         route = runner.model_state.decode_kv
         for span in plan.spans:
             depth = None if route is not None and not span.prefill else span.depth
-            key = depth, span.prefill, lanes[span.request_id]
+            key = (
+                depth,
+                span.prefill,
+                span.prefill and span.token_count == 1,
+                lanes[span.request_id],
+            )
             groups[key].append(span)
             lanes[span.request_id] += 1
         result = []
@@ -468,16 +498,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroLayer)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
-        owners = tuple(
-            layer._cache(depth)
-            for depth in range(config.total_ut_steps)
-            for layer in self.model.layers
-        )
-        self._exit_kv = (
-            _OuroExitKV(owners, len(self.model.layers))
-            if all(isinstance(owner.impl, TritonAttentionImpl) for owner in owners)
-            else None
-        )
+        self._exit_kv = None
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         step = loop_execution.get()
