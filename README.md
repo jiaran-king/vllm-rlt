@@ -69,17 +69,21 @@ budget and separate FULL decode and PIECEWISE prefill graphs.
 export VLLM_PLUGINS=rlt VLLM_USE_BREAKABLE_CUDAGRAPH=1
 INKLING_CC='{"mode":0,"cudagraph_mode":"FULL_AND_PIECEWISE","use_breakable_cudagraph":true,"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,192,256,384,512,768,1024]}'
 vllm-rlt serve "$INKLING" --served-model-name inkling --language-model-only \
-  --async-scheduling --generation-config vllm --no-enable-prefix-caching \
+  --async-scheduling --generation-config vllm --enable-prefix-caching \
   --max-num-batched-tokens 1024 --max-num-seqs 64 --gpu-memory-utilization 0.85 \
   -cc "$INKLING_CC" --rlt-async-prefill-lookahead --rlt-packed-prefill \
   --rlt-merge-decode-core --rlt-merge-prefill-core --rlt-boundary-policy lockstep
 ```
 
-Set `INKLING` to the checkpoint path. For fixed-three responses send
-`{"rlt_target_loops":3}` in `vllm_xargs`. For variable depth set the target to
-1, 2 or 3 per request.
+Set `INKLING` to the checkpoint path. **C1** sends `{"rlt_target_loops":3}`
+in `vllm_xargs`. **C2** uses the same server and sets the target to 1, 2 or 3
+per request. Both run the prompt at checkpoint depth. Enable prefix caching for
+shared system prompts or multi-turn conversations. A later turn can reuse a
+completed prompt block. A generated block becomes reusable only after a
+checkpoint-depth request completes the block. Use `--no-enable-prefix-caching`
+to reproduce the cache-off W1–W7 measurements.
 
-For shallow-heavy queues where one-loop latency matters most, replace the last
+For shallow-heavy queues where one-loop latency matters most, **C_mixed** replaces the last
 policy argument with `--rlt-boundary-policy coalesced --rlt-mixed-core
 --rlt-compact-mixed-core`. Coalescing can improve one-loop latency while
 lengthening the three-loop tail. Both mixed CORE flags are required to share
@@ -112,15 +116,28 @@ vllm-rlt serve "$OURO" --served-model-name ouro --trust-remote-code \
   -cc "$OURO_CC"
 ```
 
-For concurrent 128-token prompts use a 4,096-token budget when capture memory
-allows. Change `--max-num-batched-tokens` to `4096` and the prefill grid to
-`[128,256,512,1024,2048,3072,3968,4096]`. This fits 32 complete prompts in
-one batch and costs additional graph memory and startup time. Fixed-four
+The **1,024 general preset** above bounds prompt work per batch. For bursts
+of 32 concurrent 128-token prompts, use the **4,096 general preset**. Change
+`--max-num-batched-tokens` to `4096` and the prefill grid to
+`[128,256,512,1024,2048,3072,3968,4096]`. All 32 prompts fit in one batch.
+Allow about **4.3 GiB for CUDA graph capture** at 4,096 on this H20-3e
+configuration, including the conditional decode graphs. Fixed-four
 requests set `{"rlt_target_loops":4}`. For learned per-token exits set
 `{"rlt_exit_threshold":0.35,"rlt_min_loops":1,"rlt_max_loops":4}` in
 `vllm_xargs`. Batched recurrent attention requires one rank, BF16 model and KV,
 SM90 and loaded Triton attention implementations at every depth. Other
 configurations use singleton execution and native KV backfill.
+
+Both general presets infer their ordinary prefill layouts. For a workload with
+known ragged prompt splits, opt in with `ouro_prefill_graph_layouts` in
+`--additional-config`. Each list specifies the exact per-request token counts
+in a batch. Include its total in the prefill capture grid. For example,
+`--additional-config '{"ouro_prefill_graph_layouts":[[2,124]]}'` uses a
+126-token bucket for the two-request split. Leave the option unset for general
+serving. To reuse completed prompt blocks across turns, replace
+`--no-enable-prefix-caching` with `--enable-prefix-caching`. Fixed-four can
+also publish completed generated blocks. Adaptive requests with an early-exit
+policy publish only their full-depth prompt prefix.
 
 ## Documentation
 

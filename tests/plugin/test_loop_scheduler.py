@@ -584,6 +584,65 @@ def test_next_turn_reuses_only_full_depth_committed_decode(
     assert rest == [None, None]
 
 
+@pytest.mark.parametrize(
+    ("loops", "threshold", "receipts", "expected_hit"),
+    [(4, None, (3, 3, 3, 3), 8), (None, 0.35, (0, 2, 1, 3), 4)],
+    ids=["fixed-four", "adaptive"],
+)
+def test_ouro_single_receipt_publishes_only_reusable_prefixes(
+    scheduler_factory, loops, threshold, receipts, expected_hit
+):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(ouro=True, prefix=True, log_stats=True)
+    prompt = [1, 2, 3, 4]
+    donor = request(
+        "donor", loops, threshold=threshold, prompt=prompt, max_tokens=5, block_hasher=hasher
+    )
+    reader = request("reader", prompt=prompt + [42] * 5 + [9], max_tokens=1, block_hasher=hasher)
+    scheduler.add_request(donor)
+    for _ in range(4):
+        plan = scheduler.schedule()
+        assert plan.spans[0].prefill and not plan.finish_decode_batch
+        assert scheduler.kv.get_computed_blocks(reader)[1] == 0
+        complete(scheduler, plan)
+
+    for position, receipt in enumerate(receipts, start=len(prompt)):
+        plan = scheduler.schedule()
+        (span,) = plan.spans
+        assert plan.finish_decode_batch and span.depth == 0 and span.token_start == position
+        # Reservation, including at the second block boundary, cannot publish live KV.
+        assert scheduler.kv.get_computed_blocks(reader)[1] == len(prompt)
+        result = scheduler.update_from_output(
+            plan,
+            LoopModelRunnerOutput(
+                req_ids=["donor"], sampled_token_ids=[[42]], exit_depths=(receipt,)
+            ),
+        )[0]
+        assert result.scheduler_stats is None
+        assert donor.num_computed_tokens == position + 1
+
+    # The last adaptive receipt ran four passes, but earlier positions in its block exited.
+    assert donor.is_finished() and scheduler.kv.get_computed_blocks(reader)[1] == expected_hit
+    scheduler.add_request(reader)
+    plan = scheduler.schedule()
+    assert plan.spans[0].token_start == expected_hit
+    stats = complete(scheduler, plan)[0].scheduler_stats.prefix_cache_stats
+    assert (stats.requests, stats.queries, stats.hits) == (1, 10, expected_hit)
+    while not reader.is_finished():
+        result = complete(scheduler, scheduler.schedule()).get(0)
+        if result is not None:
+            assert result.scheduler_stats is None
+    (row,) = result.outputs
+    assert row.prefill_stats.num_local_cached_tokens == expected_hit
+    assert row.prefill_stats.num_computed_tokens == 10 - expected_hit
+
+
 def test_sparse_hybrid_cache_retains_discovered_shared_prefix(scheduler_factory):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_manager import KVCacheManager
