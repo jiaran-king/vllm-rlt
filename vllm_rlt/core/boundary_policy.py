@@ -2,12 +2,7 @@
 
 from bisect import bisect_left
 
-from vllm.config.compilation import (
-    decode_cudagraph_capture_max_tokens,
-    decode_cudagraph_capture_shapes,
-)
-
-from vllm_rlt.config import effective_compact_mixed_core
+from vllm_rlt.config import effective_compact_mixed_core, loop_capture_sizes, loop_graph_mode
 from vllm_rlt.core.loop import LoopOp
 from vllm_rlt.models.specs import layer_costs
 
@@ -26,24 +21,11 @@ class BoundaryPolicy:
         if (
             (scheduler.finish_decode_token or scheduler.coalesce_boundaries)
             and compilation is not None
-            and compilation.max_cudagraph_capture_size
             and not vllm_config.cache_config.enable_prefix_caching
             and vllm_config.parallel_config.tensor_parallel_size == 1
         ):
-            self.prompt_sizes = tuple(
-                sorted(
-                    n
-                    for n in compilation.prefill_cudagraph_capture_token_sizes or ()
-                    if 0 < n <= scheduler.max_num_batched_tokens
-                )
-            )
-            self.decode_sizes = tuple(
-                n
-                for n, _ in decode_cudagraph_capture_shapes(
-                    compilation.decode_cudagraph_capture_request_sizes or (),
-                    {1: min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)},
-                    decode_cudagraph_capture_max_tokens(compilation),
-                )
+            self.prompt_sizes, self.decode_sizes = loop_capture_sizes(
+                vllm_config, loop_graph_mode(compilation)
             )
 
     def full_coda(self):

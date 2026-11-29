@@ -85,6 +85,7 @@ class _DecodeCohort:
         return replace(
             batch,
             num_computed_tokens_np=computed,
+            max_seq_len_np=state.max_seq_len_np,
             seq_lens_cpu_upper_bound=torch.from_numpy(lengths),
         )
 

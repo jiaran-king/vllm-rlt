@@ -456,7 +456,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         return sum(not state.request.is_finished() for state in self._states.values())
 
     def has_finished_requests(self):
-        return bool(self._finished or self._rejected_by_client)
+        return bool(self._finished or self._rejected_by_client or self._finished_by_client)
 
     @property
     def pause_state(self):

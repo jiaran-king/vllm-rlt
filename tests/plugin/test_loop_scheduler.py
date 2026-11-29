@@ -9,6 +9,7 @@ from vllm_rlt.core.loop import LoopOp
 @pytest.fixture
 def scheduler_factory():
     pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
@@ -36,6 +37,8 @@ def scheduler_factory():
         decode_state_slots=False,
         core_layers=12,
         capture_sizes=(),
+        graph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        include_finished_set=False,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
@@ -47,6 +50,7 @@ def scheduler_factory():
             text = SimpleNamespace(model_type="ouro", total_ut_steps=4)
         config = SimpleNamespace(
             compilation_config=SimpleNamespace(
+                cudagraph_mode=graph_mode,
                 prefill_cudagraph_capture_token_sizes=capture_sizes,
                 decode_cudagraph_capture_request_sizes=(1, 2, 4),
                 max_cudagraph_capture_size=max(capture_sizes, default=0),
@@ -90,7 +94,14 @@ def scheduler_factory():
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
         group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
-        return scheduler_cls(config, KVCacheConfig(num_blocks, [], [group]), None, 4, 4)
+        return scheduler_cls(
+            config,
+            KVCacheConfig(num_blocks, [], [group]),
+            None,
+            4,
+            4,
+            include_finished_set=include_finished_set,
+        )
 
     return make
 
@@ -1289,3 +1300,39 @@ def test_failed_decode_page_growth_runs_an_already_reserved_core(scheduler_facto
         assert not plan.finished_req_ids
     finally:
         pool.free_blocks(held)
+
+
+def test_waiting_cancel_delivers_the_sole_client_notification(scheduler_factory):
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(include_finished_set=True)
+    scheduler.add_request(request("waiting"))
+    scheduler.finish_requests("waiting", RequestStatus.FINISHED_ABORTED)
+    assert scheduler.get_num_unfinished_requests() == 0 and scheduler.has_finished_requests()
+    result = complete(scheduler, scheduler.schedule())
+    assert result[0].finished_requests == {"waiting"} and not result[0].outputs
+    assert not scheduler.has_finished_requests()
+
+
+@pytest.mark.parametrize(
+    ("mode", "prompts", "decode"),
+    [
+        ("FULL_DECODE_ONLY", (), (1, 2, 4)),
+        ("PIECEWISE", (1, 3, 128), (1, 3)),
+        ("NONE", (), ()),
+    ],
+)
+def test_prompt_admission_prices_only_available_capture_modes(
+    scheduler_factory, mode, prompts, decode
+):
+    from vllm.config.compilation import CUDAGraphMode
+
+    scheduler = scheduler_factory(
+        finish_decode_token=True,
+        graph_mode=CUDAGraphMode[mode],
+        capture_sizes=(1, 3, 128, 256),
+        token_budget=512,
+        max_model_len=32,
+    )
+    assert scheduler.boundary.prompt_sizes == prompts
+    assert scheduler.boundary.decode_sizes == decode

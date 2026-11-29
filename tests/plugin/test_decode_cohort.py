@@ -9,7 +9,10 @@ from vllm_rlt.core.loop import LoopOp, LoopSpan
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch, device):
+@pytest.mark.parametrize("known_max", [True, False])
+def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(
+    monkeypatch, device, known_max
+):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -31,6 +34,7 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
         num_computed_tokens_np: np.ndarray
         seq_lens_cpu_upper_bound: torch.Tensor
         query_start_loc: torch.Tensor
+        max_seq_len_np: int | None
         fast_prefill: None = None
 
     width = 8
@@ -96,6 +100,7 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
             computed[ids],
             buffers.seq_lens.cpu().clone(),
             buffers.query_start_loc,
+            state.max_seq_len_np,
         )
 
     builder = SimpleNamespace(
@@ -175,6 +180,7 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
             prefill_len_np=np.ones(n),
             num_draft_tokens_np=None,
             has_prefill=False,
+            max_seq_len_np=None if base == 300 and not known_max else base + n - 1,
         )
         desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, n, n)
         spans = tuple(
@@ -184,6 +190,7 @@ def test_returning_decode_cohort_refreshes_tokens_slots_and_metadata(monkeypatch
         ctx = loop_execution.set(step)
         try:
             batch = runner.prepare_inputs(None, state, desc, 0)
+            assert batch.max_seq_len_np == state.max_seq_len_np
             blocks, mapping = runner.prepare_attn(batch)
             metadata = model_state.prepare_attn(batch, desc.cg_mode, blocks, mapping, groups, None)
             assert [s.request_id for s in step.ordered] == ids

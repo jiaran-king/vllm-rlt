@@ -99,3 +99,47 @@ def effective_compact_mixed_core(vllm_config, options: LoopRuntimeConfig) -> boo
         and not options.decode_pipeline
         and not options.self_speculation
     )
+
+
+def loop_graph_mode(compilation):
+    """The per-op mode survives disabling MRv2's whole-model capture in UniProc."""
+    return getattr(compilation, "_rlt_op_graph_mode", compilation.cudagraph_mode)
+
+
+def loop_capture_sizes(config, mode):
+    """Static prompt and decode widths shared by admission and graph capture."""
+    from vllm.config.compilation import (
+        CUDAGraphMode,
+        decode_cudagraph_capture_max_tokens,
+        decode_cudagraph_capture_shapes,
+    )
+
+    if mode is None or mode is CUDAGraphMode.NONE:
+        return (), ()
+    compilation = config.compilation_config
+    scheduler = config.scheduler_config
+    prefill_limit = min(
+        scheduler.max_num_batched_tokens,
+        scheduler.max_num_seqs * config.model_config.max_model_len,
+    )
+    prefill_sizes = sorted(set(compilation.prefill_cudagraph_capture_token_sizes or ()))
+    prefill = tuple(
+        size
+        for size in prefill_sizes
+        if mode.mixed_mode() is CUDAGraphMode.PIECEWISE and 0 < size <= prefill_limit
+    )
+    decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
+    if mode.decode_mode() is CUDAGraphMode.FULL:
+        decode = tuple(
+            requests
+            for requests, _ in decode_cudagraph_capture_shapes(
+                compilation.decode_cudagraph_capture_request_sizes or (),
+                {1: decode_limit},
+                decode_cudagraph_capture_max_tokens(compilation),
+            )
+        )
+    elif mode.decode_mode() is CUDAGraphMode.PIECEWISE:
+        decode = tuple(size for size in prefill_sizes if 0 < size <= decode_limit)
+    else:
+        decode = ()
+    return prefill, decode

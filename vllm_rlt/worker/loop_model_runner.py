@@ -247,6 +247,7 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
                         else CachedRequestData.make_empty()
                     ),
                     finished_req_ids=scheduler_output.finished_req_ids if index == 0 else set(),
+                    preempted_req_ids=scheduler_output.preempted_req_ids if index == 0 else None,
                     new_block_ids_to_zero=(
                         scheduler_output.new_block_ids_to_zero if index == 0 else None
                     ),

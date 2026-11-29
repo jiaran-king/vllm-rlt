@@ -348,6 +348,7 @@ class _OuroModelState(DefaultModelState):
 
     def release_profile_capture(self):
         self.decode_kv = None
+        self._split_workspace.clear()
 
     def capture_recipes(self, runner, graphs, rows, depth, metadata):
         yield from ordinary_capture_steps(rows, depth, graphs, boundaries=False)

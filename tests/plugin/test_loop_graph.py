@@ -523,6 +523,8 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
         spans += (LoopSpan("e", 0, 14, 0, prefill=True),)
     output = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
     output.new_block_ids_to_zero = [11]
+    output.preempted_req_ids = {"preempted"}
+    runner._decode_cohorts = {}
     runner.execute_model(output)
 
     groups = [tuple(step.num_scheduled_tokens) for step in submissions]
@@ -536,6 +538,9 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     else:
         assert groups == [("a", "d"), ("b", "e") if has_prefill else ("b",), ("c",)]
         assert not any(merged)
+    assert [s.preempted_req_ids for s in submissions] == [{"preempted"}] + [None] * (
+        len(groups) - 1
+    )
     assert [step.new_block_ids_to_zero for step in submissions] == (
         [[11]] + [None] * (len(groups) - 1)
     )

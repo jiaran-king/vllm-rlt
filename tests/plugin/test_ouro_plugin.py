@@ -245,6 +245,10 @@ def test_ouro_decode_reuses_split_kv_workspace_at_larger_sizes():
     assert wide.seq_threshold_3D == 24 and wide.softmax_segm_output.shape == (32, 2, 16, 4)
     assert prepare(32, 1).softmax_segm_output is wide.softmax_segm_output
     assert prepare(24, 128).seq_threshold_3D == 8
+    state.decode_kv = object()
+    state.release_profile_capture()
+    assert state.decode_kv is None and not state._split_workspace
+    assert prepare(24, 1).softmax_segm_output is not wide.softmax_segm_output
 
 
 @pytest.mark.gpu
