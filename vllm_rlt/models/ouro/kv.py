@@ -199,13 +199,8 @@ class _OuroDecodeKV:
         for layer, cache in zip(model.layers, self.views, strict=True):
             query, key, value = layer._project(positions, hidden, ())
             owner = layer.self_attn.attn
-            q = query.view(-1, owner.num_heads, owner.head_size)
-            k = key.view(-1, owner.num_kv_heads, owner.head_size)
-            v = value.view(-1, owner.num_kv_heads, owner.head_size_v)
-            out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-            owner.impl.do_kv_cache_update(owner, k, v, cache, routed_slots)
-            owner.impl.forward(owner, q, k, v, cache, routed, output=out)
-            hidden = layer._finish(hidden, out.view_as(query), (), ())
+            out = layer.decode(owner, query, key, value, cache, routed, routed_slots)
+            hidden = layer._finish(hidden, out, (), ())
         # A request cannot consume its next token before this CORE receipt. Stage
         # potential exits now. A continuing pass overwrites its own native slot
         # before reading attention, exactly as it would after a deferred copy.

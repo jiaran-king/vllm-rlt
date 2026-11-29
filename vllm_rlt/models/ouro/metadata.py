@@ -5,7 +5,10 @@ from dataclasses import replace
 import torch
 from vllm import envs
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionMetadata,
+    TritonAttentionMetadataBuilder,
+)
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_rlt.core.loop import LoopOp
@@ -21,6 +24,9 @@ class _OuroModelState(DefaultModelState):
 
     def prepare_capture(self, runner, graphs):
         self.decode_kv = None
+        model = runner.get_model()
+        for layer in model.model.layers:
+            layer.hopper_decode = False
         if self.batched_attention and graphs.mode.mixed_mode() is CUDAGraphMode.PIECEWISE:
             missing = runner.get_model()._prefill_layouts.keys() - set(graphs.prefill_sizes)
             if missing:
@@ -40,6 +46,17 @@ class _OuroModelState(DefaultModelState):
         ):
             self.decode_kv = _OuroDecodeKV.bind(runner.get_model().model.layers)
             if self.decode_kv is not None:
+                for layer in model.model.layers:
+                    impl = layer.self_attn.attn.impl
+                    layer.hopper_decode = model._batch_prompt_projections and (
+                        impl.sliding_window == (-1, -1)
+                        and impl.alibi_slopes is None
+                        and not impl.logits_soft_cap
+                        and impl.sinks is None
+                        and impl.chunk_lookback < 0
+                        and not impl.use_td
+                        and layer.self_attn.attn.kv_cache.stride(-1) == 1
+                    )
                 self.decode_kv.sampler = runner.sampler
                 if (
                     runner.vllm_config.max_concurrent_batches == 1
@@ -107,6 +124,18 @@ class _OuroModelState(DefaultModelState):
         model.rlt_graph_warmup = self.batched_attention
         self._split_workspace = {}
         self.decode_kv = None
+
+    def persistent_metadata_buffers(self, attn_groups):
+        # These are scratch outputs. All passes use the same worker stream, and
+        # the split-KV kernel initializes the active segments before reduction.
+        yield from self._split_workspace.values()
+        for groups in attn_groups:
+            for group in groups:
+                builder = group.get_metadata_builder()
+                if isinstance(builder, TritonAttentionMetadataBuilder):
+                    yield builder.softmax_segm_output
+                    yield builder.softmax_segm_max
+                    yield builder.softmax_segm_expsum
 
     def _preserve_decode_reduction(self, metadata):
         # Triton uses split-KV at one request, but switches to its 2D reduction
