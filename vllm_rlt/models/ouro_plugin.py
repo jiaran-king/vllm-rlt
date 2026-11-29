@@ -1,7 +1,7 @@
 """Ouro's recurrent layer execution on vLLM's dense model components."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
@@ -15,9 +15,10 @@ from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl, TritonAt
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.core.loop import LoopOp
 from vllm_rlt.models.base import ExecutionGroup
 from vllm_rlt.worker.kv_updates import backfill_kv, mask_slot_mapping
-from vllm_rlt.worker.loop_state import loop_execution, ordinary_capture_steps
+from vllm_rlt.worker.loop_state import LoopExecution, loop_execution, ordinary_capture_steps
 
 
 @triton.jit
@@ -36,15 +37,23 @@ def _copy_exit_slots(
     column_stride: tl.constexpr,
     select_rows: tl.constexpr,
     tile: tl.constexpr,
+    tagged_steps: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
-    if select_rows:
+    if tagged_steps:
+        tag = tl.load(Rows + row)
+        if tag < tagged_steps:
+            return
+        depth = tag - tagged_steps
+    elif select_rows:
         row = tl.load(Rows + row)
     slot = tl.load(Slots + row)
     if slot < 0:
         return
     layer = tl.program_id(1)
     target = depth + 1 + tl.program_id(2) // heads
+    if tagged_steps and target >= tagged_steps:
+        return
     head = tl.program_id(2) % heads
     src = tl.load(Pointers + depth * layers + layer).to(tl.pointer_type(tl.uint16))
     dst = tl.load(Pointers + target * layers + layer).to(tl.pointer_type(tl.uint16))
@@ -179,15 +188,160 @@ class _OuroState:
     remaining: torch.Tensor | None = None
 
 
+@dataclass(slots=True)
+class _OuroGateReceipt:
+    sample_mask: torch.Tensor
+
+    def resolve_samples(self, step, output):
+        # A gate-bearing decode span produces one token on exit. The native
+        # sampler has already copied its mask-filtered counts to the host.
+        sampled = dict(zip(output.req_ids, output.sampled_token_ids, strict=True))
+        for span in step.ordered:
+            if span.check_exit and not span.last_core and sampled[span.request_id]:
+                step.exit_depths[span.request_id] = span.depth
+                del step.state[span.request_id][span.token_start]
+
+
+@dataclass(slots=True)
+class _OuroDecodeKV:
+    """Address each row's native recurrent cache using Triton's ordinary block table."""
+
+    views: list[torch.Tensor]
+    first_pages: torch.Tensor
+    page_stride: int
+    pointers: torch.Tensor
+    sampler: object | None = None
+
+    @classmethod
+    def bind(cls, layers):
+        views, pointers = [], []
+        layout = None
+        for layer in layers:
+            caches = [owner.kv_cache for owner in (layer.self_attn.attn, *layer.pass_caches)]
+            first = caches[0]
+            if first.ndim != 4 or first.dtype != torch.bfloat16:
+                return None
+            page = first[0].numel()
+            base = min(c.storage_offset() for c in caches)
+            offsets = [c.storage_offset() - base for c in caches]
+            if first.stride(0) % page or any(offset % page for offset in offsets):
+                return None
+            if any(
+                c.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+                or c.shape != first.shape
+                or c.stride() != first.stride()
+                or c.dtype != first.dtype
+                for c in caches
+            ):
+                return None
+            starts = tuple(offset // page for offset in offsets)
+            stride = first.stride(0) // page
+            geometry = starts, stride, first.shape[1:], first.stride()
+            if layout is not None and layout != geometry:
+                return None
+            layout = geometry
+            pointers.append([c.data_ptr() for c in caches])
+            pages = max(starts) + (first.size(0) - 1) * stride + 1
+            if pages > 2**31:
+                return None
+            views.append(
+                first.as_strided((pages, *first.shape[1:]), (page, *first.stride()[1:]), base)
+            )
+        return cls(
+            views,
+            first.new_tensor(starts, dtype=torch.int32),
+            stride,
+            first.new_tensor(list(zip(*pointers, strict=True)), dtype=torch.int64),
+        )
+
+    def route_pages(self, block_table, slots, depths):
+        block_size = self.views[0].size(2)
+        base = self.first_pages[depths]
+        table = block_table * self.page_stride + base[:, None]
+        pages = (slots // block_size) * self.page_stride + base
+        routed_slots = torch.where(slots >= 0, pages * block_size + slots % block_size, -1)
+        return table, routed_slots
+
+    def run(self, model, hidden, positions, tags):
+        context = get_forward_context()
+        name = model.layers[0].self_attn.attn.layer_name
+        metadata = context.attn_metadata[name]
+        slots = context.slot_mapping[name]
+        steps = self.first_pages.numel()
+        table, routed_slots = self.route_pages(metadata.block_table, slots, tags % steps)
+        routed = replace(metadata, block_table=table)
+        for layer, cache in zip(model.layers, self.views, strict=True):
+            query, key, value = layer._project(positions, hidden, ())
+            owner = layer.self_attn.attn
+            q = query.view(-1, owner.num_heads, owner.head_size)
+            k = key.view(-1, owner.num_kv_heads, owner.head_size)
+            v = value.view(-1, owner.num_kv_heads, owner.head_size_v)
+            out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+            owner.impl.do_kv_cache_update(owner, k, v, cache, routed_slots)
+            owner.impl.forward(owner, q, k, v, cache, routed, output=out)
+            hidden = layer._finish(hidden, out.view_as(query), ())
+        # A request cannot consume its next token before this CORE receipt. Stage
+        # potential exits now. A continuing pass overwrites its own native slot
+        # before reading attention, exactly as it would after a deferred copy.
+        view = self.views[0]
+        heads, block_size, width = view.shape[1:]
+        _copy_exit_slots[(tags.numel(), len(self.views), (steps - 1) * heads)](
+            self.pointers,
+            slots,
+            tags,
+            0,
+            len(self.views),
+            heads,
+            block_size,
+            width,
+            self.page_stride * view.stride(0),
+            *view.stride()[1:],
+            False,
+            triton.next_power_of_2(width),
+            steps,
+        )
+        return model.norm(hidden)
+
+
 class _OuroModelState(DefaultModelState):
     @staticmethod
-    def capture_recipes(runner, graphs, rows, depth, metadata):
-        return ordinary_capture_steps(rows, depth, graphs, boundaries=False)
+    def is_compact_variant(variant):
+        return variant == ("decode_by_row",)
+
+    def prepare_capture(self, runner, graphs):
+        self.decode_kv = None
+        if (
+            self._sm90
+            and graphs.mode.decode_mode() is CUDAGraphMode.FULL
+            and runner._early_uva_release
+            and runner.pcp_manager is None
+            and runner.ubatch_runner is None
+            and len(runner.kv_cache_config.kv_cache_groups) == 1
+            and len(runner.attn_groups[0]) == 1
+            and runner.sampler is not None
+            and runner.get_model()._exit_kv is not None
+            and runner.get_model().config.total_ut_steps > 1
+        ):
+            self.decode_kv = _OuroDecodeKV.bind(runner.get_model().model.layers)
+            if self.decode_kv is not None:
+                self.decode_kv.sampler = runner.sampler
+
+    def release_profile_capture(self):
+        self.decode_kv = None
+
+    def capture_recipes(self, runner, graphs, rows, depth, metadata):
+        yield from ordinary_capture_steps(rows, depth, graphs, boundaries=False)
+        if self.decode_kv is not None and len(rows) > 1 and not rows[0].prefill:
+            step = LoopExecution(LoopOp.CORE, tuple(rows), {}, {}, graphs)
+            step.ordered = step.spans
+            step.model_payload = self.decode_kv
+            yield step
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._sm90 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
         self._split_workspace = {}
+        self.decode_kv = None
 
     def _preserve_decode_reduction(self, metadata):
         # Triton uses split-KV at one request, but switches to its 2D reduction
@@ -276,15 +430,30 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
 
     @staticmethod
     def execution_groups(runner, plan):
-        # A physical attention pass has one depth and at most one span per
-        # request. Prefill keeps its per-prompt dense reduction shape.
+        # A decode row can select its native pass inside the shared layer stack.
+        # Prefill still needs one depth and each prompt's own dense reduction shape.
         groups = defaultdict(list)
         lanes = defaultdict(int)
+        route = runner.model_state.decode_kv
         for span in plan.spans:
-            key = span.depth, span.prefill, lanes[span.request_id]
+            depth = None if route is not None and not span.prefill else span.depth
+            key = depth, span.prefill, lanes[span.request_id]
             groups[key].append(span)
             lanes[span.request_id] += 1
-        return [ExecutionGroup(tuple(spans)) for spans in groups.values()]
+        result = []
+        for spans in groups.values():
+            mixed = any(s.depth != spans[0].depth for s in spans)
+            graphs = runner._loop_graphs
+            if mixed and graphs.padded_decode_size(len(spans)) not in graphs.compact_full_sizes:
+                by_depth = defaultdict(list)
+                for span in spans:
+                    by_depth[span.depth].append(span)
+                result.extend(ExecutionGroup(tuple(group)) for group in by_depth.values())
+            else:
+                result.append(
+                    ExecutionGroup(tuple(spans), merged=mixed, payload=route if mixed else None)
+                )
+        return result
 
     @staticmethod
     def get_model_state_cls():
@@ -326,7 +495,20 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         real_tokens = sum(sizes)
         padding = positions.shape[0] - real_tokens
         prior = []
-        if depth == 0:
+        route = step.model_payload
+        if route is not None:
+            embeds = (
+                self.model.embed_input_ids(input_ids) if any(s.depth == 0 for s in spans) else None
+            )
+            prior = [
+                step.state[s.request_id].pop(s.token_start) if s.depth else None for s in spans
+            ]
+            hidden = torch.cat(
+                [p.hidden if p is not None else embeds[i : i + 1] for i, p in enumerate(prior)]
+            )
+            if padding:
+                hidden = torch.nn.functional.pad(hidden, (0, 0, 0, padding))
+        elif depth == 0:
             hidden = self.model.embed_input_ids(input_ids)
         else:
             prior = [step.state[span.request_id].pop(span.token_start) for span in spans]
@@ -347,7 +529,24 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             else:
                 prefill_sizes = (*sizes, padding)
         graphs = step.graphs
-        if graphs is None:
+        if route is not None:
+            # A tagged row may finish here. Fixed full-depth rows never need a copy.
+            steps = self.config.total_ut_steps
+            tags = torch.tensor(
+                [s.depth + steps * (s.last_core or s.check_exit) for s in spans] + [0] * padding
+            ).to(hidden.device, non_blocking=True)
+            hidden = graphs.run(
+                ("decode_by_row",),
+                step,
+                lambda x, pos, d: route.run(self.model, x, pos, d),
+                hidden,
+                positions,
+                tags,
+                stack_input_blocks=hidden.shape[0],
+                stack_output_blocks=0,
+                positions_index=1,
+            )
+        elif graphs is None:
             hidden, kv = self._run_pass(
                 positions, hidden, depth, capture_kv=capture_kv, prefill_sizes=prefill_sizes
             )
@@ -381,7 +580,20 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             )
 
         live = hidden[:real_tokens]
-        remaining, exited = self._gate_exits(spans, live, sizes, prior)
+        deferred = None
+        if (
+            route is not None
+            and step.prepared_batch is not None
+            and any(s.check_exit for s in spans)
+        ):
+            slots = step.prepared_batch.inputs.idx_mapping_np
+            sampler = route.sampler
+            if any(s.last_core for s in spans) or (
+                not sampler.sampling_states.temperature.np[slots].any()
+                and not sampler.needs_logits_processing[slots].any()
+            ):
+                deferred = step
+        remaining, exited = self._gate_exits(spans, live, sizes, prior, deferred)
         # A later replay can overwrite the graph output while a different
         # cohort is still waiting for its next depth. Copy live state once.
         if graphs is not None and any(
@@ -393,8 +605,12 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         for index, (span, row) in enumerate(zip(spans, rows, strict=True)):
             if span.last_core or index in exited:
                 if span.check_exit:
-                    step.exit_depths[span.request_id] = depth
-                if can_skip and not span.prefill:
+                    step.exit_depths[span.request_id] = span.depth
+                if (
+                    route is None
+                    and span.depth + 1 < self.config.total_ut_steps
+                    and not span.prefill
+                ):
                     backfill.add(index)
             else:
                 step.state.setdefault(span.request_id, {})[span.token_start] = _OuroState(
@@ -423,11 +639,14 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 ctx.slot_mapping = slots
         return hidden
 
-    def _gate_exits(self, spans, hidden, sizes, prior):
+    def _gate_exits(self, spans, hidden, sizes, prior, deferred=None):
         checked = [i for i, span in enumerate(spans) if span.check_exit and not span.last_core]
         if not checked:
             return {}, set()
-        if len(checked) == hidden.shape[0]:
+        if deferred is not None and len(checked) != len(spans):
+            indices = torch.tensor(checked).to(hidden.device, non_blocking=True)
+            gate_input = hidden.index_select(0, indices)
+        elif len(checked) == hidden.shape[0]:
             gate_input = hidden
         else:
             # Only decode spans carry a gate; prefill spans can have many tokens.
@@ -436,15 +655,28 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         hazard = self.model.early_exit_gate(gate_input).float().sigmoid().view(-1)
         remaining = 1.0 - hazard
         if prior:
-            remaining = torch.cat([prior[i].remaining for i in checked]) * remaining
+            previous = [prior[i].remaining if prior[i] is not None else None for i in checked]
+            if any(p is not None for p in previous):
+                one = remaining.new_ones(1) if any(p is None for p in previous) else None
+                remaining = torch.cat([p if p is not None else one for p in previous]) * remaining
         thresholds = [
             spans[i].exit_threshold if spans[i].depth + 1 >= spans[i].min_loops else 2.0
             for i in checked
         ]
         threshold = thresholds[0] if len(set(thresholds)) == 1 else remaining.new_tensor(thresholds)
-        reached = (1.0 - remaining >= threshold).tolist()
-        return dict(zip(checked, remaining.split(1), strict=True)), {
-            i for i, exit_now in zip(checked, reached, strict=True) if exit_now
+        reached = 1.0 - remaining >= threshold
+        masses = dict(zip(checked, remaining.split(1), strict=True))
+        if deferred is not None:
+            mask = reached
+            if len(checked) != len(spans):
+                mask = torch.tensor([s.last_core for s in spans]).to(
+                    hidden.device, non_blocking=True
+                )
+                mask.index_copy_(0, indices, reached)
+            deferred.model_payload = _OuroGateReceipt(mask)
+            return masses, set()
+        return masses, {
+            i for i, exit_now in zip(checked, reached.tolist(), strict=True) if exit_now
         }
 
     def _run_pass(self, positions, hidden, depth, *, capture_kv, prefill_sizes=()):

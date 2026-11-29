@@ -61,7 +61,8 @@ def test_prefill_and_gate_keep_each_requests_rows(monkeypatch):
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_sampling_one_exit_preserves_continuing_rows(monkeypatch, device):
+@pytest.mark.parametrize("device_gate", [False, True])
+def test_sampling_one_exit_preserves_continuing_rows(monkeypatch, device, device_gate):
     pytest.importorskip("vllm")
     from vllm.v1.worker.gpu.input_batch import post_update
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -94,7 +95,10 @@ def test_sampling_one_exit_preserves_continuing_rows(monkeypatch, device):
     monkeypatch.setattr(GPUModelRunner, "postprocess_sampled", post)
     step = LoopExecution(LoopOp.CORE, spans, {}, {})
     step.ordered = spans
-    step.exit_depths["exit"] = 2
+    if device_gate:
+        step.model_payload = SimpleNamespace(sample_mask=torch.tensor([False, True], device=device))
+    else:
+        step.exit_depths["exit"] = 2
     handle = loop_execution.set(step)
     try:
         _, sampled, rej = runner.sample(None, None, None)
@@ -307,3 +311,68 @@ def test_piecewise_only_prefill_and_decode_share_a_small_graph():
         finally:
             loop_execution.reset(token)
     assert signatures[0] == signatures[1]
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_mixed_depth_pages_address_native_cache_views(interleaved):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.ouro_plugin import _OuroDecodeKV
+
+    # Both cache layouts are used by MRv2. Give each depth and physical page
+    # distinguishable data and compare the routed reads and writes to native views.
+    layers = []
+    for _ in range(2):
+        layout = (3, 4) if interleaved else (4, 3)
+        backing = torch.randn(*layout, 2, 4, 8, dtype=torch.bfloat16)
+        caches = backing.unbind(1 if interleaved else 0)
+        owners = [SimpleNamespace(kv_cache=cache) for cache in caches]
+        layers.append(
+            SimpleNamespace(self_attn=SimpleNamespace(attn=owners[0]), pass_caches=owners[1:])
+        )
+    route = _OuroDecodeKV.bind(layers)
+    depths = torch.tensor([3, 0, 2, 1])
+    table = torch.tensor([[1, 2], [2, 1], [0, 1], [1, 0]], dtype=torch.int32)
+    slots = torch.tensor([5, 9, 3, -1])
+    pages, routed_slots = route.route_pages(table, slots, depths)
+    for layer, view in zip(layers, route.views, strict=True):
+        owners = (layer.self_attn.attn, *layer.pass_caches)
+        for row, depth in enumerate(depths):
+            native = owners[depth].kv_cache
+            assert torch.equal(view[pages[row].long()], native[table[row].long()])
+            if slots[row] >= 0:
+                page, offset = divmod(routed_slots[row].item(), 4)
+                view[page, :, offset].fill_(17)
+                page, offset = divmod(slots[row].item(), 4)
+                assert torch.all(native[page, :, offset] == 17)
+            else:
+                assert routed_slots[row] == -1
+
+
+def test_mixed_depth_gate_starts_new_rows_with_unit_remaining_mass():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroState
+
+    model = object.__new__(LoopOuroForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.model = SimpleNamespace(early_exit_gate=lambda hidden: hidden)
+    spans = tuple(LoopSpan(str(i), 8, 1, d, exit_threshold=0.6) for i, d in enumerate((2, 0, 1)))
+    hidden = torch.zeros(3, 1)
+    prior = [
+        _OuroState(hidden[:1], torch.tensor([0.5])),
+        None,
+        _OuroState(hidden[2:], torch.tensor([0.9])),
+    ]
+    remaining, exited = model._gate_exits(spans, hidden, [1] * 3, prior)
+    assert exited == {0}
+    assert torch.equal(torch.cat(list(remaining.values())), torch.tensor([0.25, 0.5, 0.45]))
+
+    step = LoopExecution(LoopOp.CORE, spans, {s.request_id: {8: object()} for s in spans}, {})
+    step.ordered = spans
+    _, exited = model._gate_exits(spans, hidden, [1] * 3, prior, step)
+    assert not exited
+    assert step.model_payload.sample_mask.tolist() == [True, False, False]
+    step.model_payload.resolve_samples(
+        step, SimpleNamespace(req_ids=["2", "0", "1"], sampled_token_ids=[[], [42], []])
+    )
+    assert step.exit_depths == {"0": 2}
+    assert [bool(step.state[str(i)]) for i in range(3)] == [False, True, True]

@@ -266,8 +266,16 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
                 loop_execution.reset(context)
             if result is not None:
                 return result
+            resolve_samples = (
+                getattr(step.model_payload, "resolve_samples", None) if core_samples else None
+            )
             if manual_coda or (
-                core_samples and (any(span.last_core for span in spans) or step.exit_depths)
+                core_samples
+                and (
+                    resolve_samples is not None
+                    or any(span.last_core for span in spans)
+                    or step.exit_depths
+                )
             ):
                 context = loop_execution.set(step)
                 try:
@@ -276,6 +284,8 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
                     loop_execution.reset(context)
                 if isinstance(result, AsyncModelRunnerOutput):
                     result = result.get_output()
+                if resolve_samples is not None:
+                    resolve_samples(step, result)
                 if manual_coda:
                     drafts.update(step.draft_tokens)
                 if result is not None:
@@ -345,6 +355,9 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
             and step.op is LoopOp.CORE
             and getattr(self.model, "rlt_core_samples", False)
         ):
+            mask = getattr(step.model_payload, "sample_mask", None)
+            if mask is not None:
+                return output, num_sampled.masked_fill(~mask, 0), num_rejected
             # MRv2 advances computed positions by query length even for zero
             # sampled tokens. Exclude unfinished CORE rows from both receipts
             # and device-side position, token-history and penalty updates.
@@ -369,7 +382,10 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
     ):
         self._clear_prepared_batch()
         step = loop_execution.get()
-        if step is not None and step.uncommitted_row_ids is not None:
+        mask = getattr(step.model_payload, "sample_mask", None) if step is not None else None
+        if mask is not None:
+            idx_mapping = idx_mapping.masked_fill(~mask, -1)
+        elif step is not None and step.uncommitted_row_ids is not None:
             idx_mapping = idx_mapping.clone()
             idx_mapping.index_fill_(0, step.uncommitted_row_ids, -1)
         return super().postprocess_sampled(
