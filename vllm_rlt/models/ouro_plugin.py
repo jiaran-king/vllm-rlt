@@ -331,6 +331,12 @@ class _OuroModelState(DefaultModelState):
 
     def prepare_capture(self, runner, graphs):
         self.decode_kv = None
+        if self.batched_attention and graphs.mode.mixed_mode() is CUDAGraphMode.PIECEWISE:
+            missing = runner.get_model()._prefill_layouts.keys() - set(graphs.prefill_sizes)
+            if missing:
+                raise ValueError(
+                    f"Ouro prefill layout totals {sorted(missing)} need matching graph buckets"
+                )
         if (
             self.batched_attention
             and graphs.mode.decode_mode() is CUDAGraphMode.FULL
@@ -351,6 +357,14 @@ class _OuroModelState(DefaultModelState):
         self._split_workspace.clear()
 
     def capture_recipes(self, runner, graphs, rows, depth, metadata):
+        if rows[0].prefill and len(rows) > 1:
+            # PIECEWISE replays dense regions and runs attention against the live
+            # query offsets. Its projection splits must match the serving batch.
+            layout = runner.get_model()._prefill_layouts.get(sum(s.token_count for s in rows))
+            if layout is not None and len(layout) == len(rows):
+                rows = tuple(
+                    replace(span, token_count=size) for span, size in zip(rows, layout, strict=True)
+                )
         yield from ordinary_capture_steps(rows, depth, graphs, boundaries=False)
         if self.decode_kv is not None and len(rows) > 1 and not rows[0].prefill:
             step = LoopExecution(LoopOp.CORE, tuple(rows), {}, {}, graphs)
@@ -437,15 +451,27 @@ class _OuroModelState(DefaultModelState):
 
 
 class LoopOuroForCausalLM(LlamaForCausalLM):
+    """Use `ouro_prefill_graph_layouts` in additional_config for exact PIECEWISE splits.
+
+    Each list gives per-request token counts for one configured prefill bucket.
+    For example, [[2, 124]] captures that layout alongside the 126-token prompt.
+    """
+
     rlt_loop_ops = True
     rlt_core_samples = True
     rlt_graph_warmup = True
 
-    @staticmethod
-    def rlt_prefill_graph_rows(tokens, sizes, max_requests):
-        # Also capture batches of the smallest requested prefill shape. Keep
-        # one additional layout per bucket; other prompt lengths run directly.
+    def rlt_prefill_graph_rows(self, tokens, sizes, max_requests):
+        if layout := self._prefill_layouts.get(tokens):
+            return layout
         width = sizes[0]
+        if self._prefill_layouts and sizes[-1] > width * max_requests:
+            # Small tail buckets cannot tile the main prompt burst. Use the
+            # smallest configured width that fits the largest bucket in one batch.
+            width = next(
+                (s for s in sizes if sizes[-1] % s == 0 and sizes[-1] // s <= max_requests),
+                width,
+            )
         requests, tail = divmod(tokens, width)
         return (
             (width,) * requests if width > 1 and not tail and 1 < requests <= max_requests else ()
@@ -497,6 +523,24 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         if getattr(config, "rope_parameters", None) is None:
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroLayer)
+        self._prefill_layouts = {}
+        for shape in (vllm_config.additional_config or {}).get("ouro_prefill_graph_layouts", ()):
+            if not isinstance(shape, (list, tuple)) or not (
+                1 < len(shape) <= vllm_config.scheduler_config.max_num_seqs
+                and all(
+                    type(n) is int and 0 < n <= vllm_config.model_config.max_model_len
+                    for n in shape
+                )
+            ):
+                raise ValueError(
+                    "ouro_prefill_graph_layouts requires valid per-request token counts"
+                )
+            if 1 in shape and max(shape) > 1:
+                raise ValueError("Ouro runs unit-query prefill tails in a separate attention group")
+            total = sum(shape)
+            if total in self._prefill_layouts:
+                raise ValueError(f"multiple Ouro prefill layouts for {total} tokens")
+            self._prefill_layouts[total] = tuple(shape)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
         self._exit_kv = None
 

@@ -382,6 +382,30 @@ def test_mixed_depth_gate_starts_new_rows_with_unit_remaining_mass():
     assert [bool(step.state[str(i)]) for i in range(3)] == [False, True, True]
 
 
+def test_ragged_prefill_capture_preserves_projection_splits_and_whole_prompt_buckets():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroModelState
+
+    model = object.__new__(LoopOuroForCausalLM)
+    torch.nn.Module.__init__(model)
+    model._prefill_layouts = {126: (2, 124)}
+    grid = (1, 4, 40, 126, 127, 128, 256, 512, 1024)
+    assert model.rlt_prefill_graph_rows(126, grid, 32) == (2, 124)
+    assert model.rlt_prefill_graph_rows(512, grid, 32) == (128,) * 4
+
+    state = object.__new__(_OuroModelState)
+    state.decode_kv = None
+    runner = SimpleNamespace(get_model=lambda: model)
+    graphs = SimpleNamespace(
+        config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=2048))
+    )
+    for dummy, expected in (((126,), (126,)), ((63, 63), (2, 124))):
+        rows = tuple(LoopSpan(str(i), 0, n, 0, prefill=True) for i, n in enumerate(dummy))
+        steps = list(state.capture_recipes(runner, graphs, rows, 4, {}))
+        assert [step.ordered[0].depth for step in steps] == [0, 1, 2, 3]
+        assert all(tuple(r.token_count for r in step.ordered) == expected for step in steps)
+
+
 def test_unit_query_prompt_tail_has_its_own_attention_group():
     pytest.importorskip("vllm")
     from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
