@@ -158,6 +158,9 @@ class LoopInklingForConditionalGeneration(
                 bind_logits_softcap(self.logits_processor)
                 for i in self.model.loop_core:
                     bind_recurrent_kernels(self.model.layers[i])
+                from vllm_rlt.models.inkling.hopper_bank import bind_banked_core
+
+                bind_banked_core(self)
         self._rlt_kernel_plans_ready = True
 
     def forward(
@@ -458,6 +461,11 @@ class LoopInklingForConditionalGeneration(
         coda_padding=None,
     ):
         model = self.model
+        banked = getattr(self, "_rlt_banked_core", None)
+        if banked is not None and bank is not None and layers == model.loop_core:
+            result = banked(stack, blocks, inputs, bank, positions, tau, depth, plan)
+            if result is not None:
+                return result
         for layer in layers:
             following = layer + 1
             following_depth = depth

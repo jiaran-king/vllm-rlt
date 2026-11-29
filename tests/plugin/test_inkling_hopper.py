@@ -85,6 +85,22 @@ def test_nvfp4_pipeline_keeps_indexed_gathers_and_the_bf16_accumulation_order():
 
 
 @pytest.mark.gpu
+def test_banked_queries_preserve_each_native_fp32_message(hopper):
+    tokens = 1
+    from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
+
+    from vllm_rlt.models.inkling.hopper_bank import _bank_messages
+
+    # Row gathering can leave a gap between the two contiguous bank blocks.
+    storage = torch.randn((2, tokens + 7, 2304), device="cuda", generator=hopper).bfloat16()
+    bank = storage[:, 3 : 3 + tokens]
+    queries = torch.randn((12, 4, 2304), device="cuda", generator=hopper) * 2304**-0.5
+    expected = torch.stack([attn_res(bank[:1], bank[1], None, q, None, 0.0, True) for q in queries])
+    actual = _bank_messages(bank, queries)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("tokens", [1, 31, 64, 192, 1024])
 def test_rank64_blend_preserves_both_controller_roundings(hopper, tokens):
     from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm, pair_rms_norm
