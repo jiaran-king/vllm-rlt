@@ -10,7 +10,7 @@ from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
 def test_prefill_and_gate_keep_each_requests_rows(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro_plugin as ouro
+    from vllm_rlt.models.ouro import model as ouro
 
     ctx = SimpleNamespace(slot_mapping={"cache": torch.arange(4)})
     monkeypatch.setattr(ouro, "get_forward_context", lambda: ctx)
@@ -117,7 +117,7 @@ def test_sampling_one_exit_preserves_continuing_rows(monkeypatch, device, device
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_batched_prefill_uses_each_prompts_dense_projection_shape(device):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro_plugin import _OuroLayer
+    from vllm_rlt.models.ouro.layer import _OuroLayer
 
     weight = torch.randn(128, 256, dtype=torch.bfloat16, device=device)
     hidden = torch.randn(25, 256, dtype=torch.bfloat16, device=device)
@@ -137,7 +137,8 @@ def test_batched_prefill_uses_each_prompts_dense_projection_shape(device):
 
 def test_batched_gate_up_keeps_each_down_projection_at_its_original_width():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroLayer
+    from vllm_rlt.models.ouro.layer import _OuroLayer
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
 
     layer = object.__new__(_OuroLayer)
     torch.nn.Module.__init__(layer)
@@ -181,7 +182,7 @@ def test_ouro_metadata_reuse_tracks_prepared_inputs_and_tables(monkeypatch):
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.ouro_plugin import _OuroModelState
+    from vllm_rlt.models.ouro.metadata import _OuroModelState
     from vllm_rlt.worker.loop_state import PreparedBatch
 
     model_state = object.__new__(_OuroModelState)
@@ -217,7 +218,7 @@ def test_ouro_metadata_reuse_tracks_prepared_inputs_and_tables(monkeypatch):
 @pytest.mark.gpu
 def test_ouro_recurrent_state_survives_another_graph_replay():
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro_plugin as ouro
+    from vllm_rlt.models.ouro import model as ouro
 
     model = object.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
@@ -266,7 +267,7 @@ def test_ouro_decode_reuses_split_kv_workspace_at_larger_sizes():
     pytest.importorskip("vllm")
     from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
 
-    from vllm_rlt.models.ouro_plugin import _OuroModelState
+    from vllm_rlt.models.ouro.metadata import _OuroModelState
 
     state = object.__new__(_OuroModelState)
     state.max_num_reqs = 32
@@ -296,7 +297,7 @@ def test_ouro_decode_reuses_split_kv_workspace_at_larger_sizes():
 @pytest.mark.parametrize("interleaved", [False, True])
 def test_ouro_backfill_copies_only_exiting_slots_across_layers(interleaved):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro_plugin import _OuroExitKV
+    from vllm_rlt.models.ouro.kv import _OuroExitKV
 
     owners = []
     for i in range(8):
@@ -361,7 +362,7 @@ def test_piecewise_only_prefill_and_decode_share_a_small_graph():
 @pytest.mark.parametrize("interleaved", [False, True])
 def test_mixed_depth_pages_address_native_cache_views(interleaved):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro_plugin import _OuroDecodeKV
+    from vllm_rlt.models.ouro.kv import _OuroDecodeKV
 
     # Both cache layouts are used by MRv2. Give each depth and physical page
     # distinguishable data and compare the routed reads and writes to native views.
@@ -395,7 +396,8 @@ def test_mixed_depth_pages_address_native_cache_views(interleaved):
 
 def test_mixed_depth_gate_starts_new_rows_with_unit_remaining_mass():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroState
+    from vllm_rlt.models.ouro.model import _OuroState
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
 
     model = object.__new__(LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
@@ -425,7 +427,7 @@ def test_mixed_depth_gate_starts_new_rows_with_unit_remaining_mass():
 
 def test_singleton_token_graph_preserves_gate_rounding_and_skips_later_passes(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro_plugin as ouro
+    from vllm_rlt.models.ouro import model as ouro
 
     model = object.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
@@ -489,7 +491,8 @@ def test_singleton_token_graph_respects_request_caps_and_slot_reuse(monkeypatch)
     pytest.importorskip("vllm")
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroModelState
+    from vllm_rlt.models.ouro.metadata import _OuroModelState
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
 
     monkeypatch.setattr(DefaultModelState, "add_request", lambda *_: None)
     monkeypatch.setattr(DefaultModelState, "remove_request", lambda *_: None)
@@ -518,7 +521,8 @@ def test_singleton_token_graph_respects_request_caps_and_slot_reuse(monkeypatch)
 
 def test_ragged_prefill_capture_preserves_projection_splits_and_whole_prompt_buckets():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroModelState
+    from vllm_rlt.models.ouro.metadata import _OuroModelState
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
 
     model = object.__new__(LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
@@ -562,7 +566,8 @@ def test_ouro_batching_follows_loaded_attention_and_device(monkeypatch, mismatch
     from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM, _OuroModelState
+    from vllm_rlt.models.ouro.metadata import _OuroModelState
+    from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
 
     monkeypatch.setattr(DefaultModelState, "__init__", lambda *_: None)
     monkeypatch.setattr(
