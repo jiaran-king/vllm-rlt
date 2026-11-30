@@ -111,6 +111,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             lanes[span.request_id] += 1
         result = []
         for spans in groups.values():
+            if len(spans) > 1 and spans[0].prefill and runner.vllm_config.lora_config is not None:
+                # LoRA row indices describe the entire physical input. Ouro
+                # keeps each prompt's original dense projection shape.
+                result.extend(ExecutionGroup((span,)) for span in spans)
+                continue
             mixed = any(s.depth != spans[0].depth for s in spans)
             graphs = runner._loop_graphs
             if mixed and graphs.padded_decode_size(len(spans)) not in graphs.compact_full_sizes:
@@ -135,9 +140,12 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             raise ValueError("rlt_silu_and_mul requires an unquantized Ouro model")
         if getattr(config, "rope_parameters", None) is None:
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
+        layouts = (vllm_config.additional_config or {}).get("ouro_prefill_graph_layouts", [])
+        if not isinstance(layouts, (list, tuple)):
+            raise ValueError("ouro_prefill_graph_layouts requires a list of layouts")
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroLayer)
         self._prefill_layouts = {}
-        for shape in (vllm_config.additional_config or {}).get("ouro_prefill_graph_layouts", ()):
+        for shape in layouts:
             if not isinstance(shape, (list, tuple)) or not (
                 1 < len(shape) <= vllm_config.scheduler_config.max_num_seqs
                 and all(

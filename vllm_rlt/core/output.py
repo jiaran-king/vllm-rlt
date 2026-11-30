@@ -35,7 +35,7 @@ class LoopSchedulerOutput(SchedulerOutput):
 
 @dataclass(slots=True)
 class LoopModelRunnerOutput(ModelRunnerOutput):
-    # Ordered by span, with None for spans that do not exit on this step.
+    # Empty when no rows exit. Otherwise ordered by span, with None for continuing rows.
     exit_depths: tuple[int | None, ...] = ()
     draft_tokens: dict[str, int] | None = None
     logprobs_by_request: dict[str, LogprobsLists] = field(default_factory=dict)

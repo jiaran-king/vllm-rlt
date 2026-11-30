@@ -318,7 +318,11 @@ class LoopModelRunner(LoopInputBatches, GPUModelRunner):
             self._loop_completion = LoopModelRunnerOutput(
                 req_ids=req_ids,
                 sampled_token_ids=[sampled.get(request_id, []) for request_id in req_ids],
-                exit_depths=tuple(exits.get(span.request_id) for span in scheduler_output.spans),
+                exit_depths=(
+                    tuple(exits.get(span.request_id) for span in scheduler_output.spans)
+                    if exits
+                    else ()
+                ),
                 draft_tokens=drafts or None,
                 logprobs_by_request=logprobs,
             )

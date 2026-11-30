@@ -103,6 +103,9 @@ class LoopCudaGraphs:
                     )
                     if len(rows) > requests:
                         self._warm_shape(runner, len(rows), tokens, True, depth)
+            capture_optional = getattr(state, "capture_optional_graphs", None)
+            if capture_optional is not None:
+                capture_optional(runner, self, depth)
             self.compact_sizes = tuple(
                 sorted(
                     {
@@ -164,7 +167,23 @@ class LoopCudaGraphs:
             return None
         return self.piecewise_sizes[index]
 
-    def _warm_shape(self, runner, requests, tokens, prefill, depth):
+    def capture_optional_decode(self, runner, depth, variant, recipes, *, max_width):
+        # Required per-pass graphs already own their memory. Only this
+        # optional variant is disposable if extra capture cannot complete.
+        try:
+            for width in reversed(self.decode_sizes):
+                if width <= max_width:
+                    self._warm_shape(runner, width, width, False, depth, recipes=recipes)
+        except RuntimeError as exc:
+            self.capture_stream.synchronize()
+            for key in tuple(self.entries):
+                if key[1] == variant:
+                    del self.entries[key]
+            logger.warning("RLT optional %s graph capture disabled: %s", variant[0], exc)
+            return False
+        return True
+
+    def _warm_shape(self, runner, requests, tokens, prefill, depth, *, recipes=None):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
         query_len, extra = divmod(tokens, requests)
@@ -187,6 +206,8 @@ class LoopCudaGraphs:
             for index in range(requests)
         )
         state: LoopModelState = runner.model_state
+        if recipes is None:
+            recipes = state.capture_recipes
         if isinstance(attn.attn_metadata, dict):
             storage = frozenset()
             if runner.pcp_manager is None and runner.dcp_size == 1 and runner.ubatch_runner is None:
@@ -208,7 +229,7 @@ class LoopCudaGraphs:
                 slot_mapping=attn.slot_mappings,
                 is_padding=inputs.is_padding[:tokens],
             ):
-                for step in state.capture_recipes(runner, self, rows, depth, attn.attn_metadata):
+                for step in recipes(runner, self, rows, depth, attn.attn_metadata):
                     context = loop_execution.set(step)
                     try:
                         model(

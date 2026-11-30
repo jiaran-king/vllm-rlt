@@ -11,6 +11,7 @@ from vllm.v1.attention.backends.triton_attn import (
 )
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
+from vllm_rlt.config import loop_capture_sizes, loop_graph_mode
 from vllm_rlt.core.loop import LoopOp
 from vllm_rlt.models.ouro.decode import DecodeTokenBatch
 from vllm_rlt.models.ouro.kv import _OuroDecodeKV, _OuroExitKV
@@ -27,12 +28,6 @@ class _OuroModelState(DefaultModelState):
         model = runner.get_model()
         for layer in model.model.layers:
             layer.hopper_decode = False
-        if self.batched_attention and graphs.mode.mixed_mode() is CUDAGraphMode.PIECEWISE:
-            missing = runner.get_model()._prefill_layouts.keys() - set(graphs.prefill_sizes)
-            if missing:
-                raise ValueError(
-                    f"Ouro prefill layout totals {sorted(missing)} need matching graph buckets"
-                )
         if (
             self.batched_attention
             and graphs.mode.decode_mode() is CUDAGraphMode.FULL
@@ -59,7 +54,8 @@ class _OuroModelState(DefaultModelState):
                     )
                 self.decode_kv.sampler = runner.sampler
                 if (
-                    runner.vllm_config.max_concurrent_batches == 1
+                    not self._conditional_capture_failed
+                    and runner.vllm_config.max_concurrent_batches == 1
                     and torch.cuda.get_device_name(self.device) == "NVIDIA H20-3e"
                     and hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node")
                 ):
@@ -90,14 +86,6 @@ class _OuroModelState(DefaultModelState):
         yield from ordinary_capture_steps(rows, depth, graphs, boundaries=False)
         if self.decode_kv is None or rows[0].prefill:
             return
-        if self.decode_kv.if_else is not None and len(rows) <= 32:
-            token_rows = tuple(
-                replace(row, exit_threshold=0.5, min_loops=depth - 1) for row in rows
-            )
-            token_step = LoopExecution(LoopOp.CORE, token_rows, {}, {}, graphs)
-            token_step.ordered = token_rows
-            token_step.model_payload = DecodeTokenBatch(self.decode_kv)
-            yield token_step
         if len(rows) == 1:
             return
         step = LoopExecution(LoopOp.CORE, tuple(rows), {}, {}, graphs)
@@ -105,10 +93,43 @@ class _OuroModelState(DefaultModelState):
         step.model_payload = self.decode_kv
         yield step
 
+    def capture_optional_graphs(self, runner, graphs, depth):
+        if self.decode_kv is None or self.decode_kv.if_else is None:
+            return
+        if not graphs.capture_optional_decode(
+            runner, depth, ("decode_token",), self._token_capture_recipes, max_width=32
+        ):
+            self._conditional_capture_failed = True
+            self.decode_kv.if_else = self.decode_kv.depths_cpu = None
+
+    def _token_capture_recipes(self, runner, graphs, rows, depth, metadata):
+        token_rows = tuple(replace(row, exit_threshold=0.5, min_loops=depth - 1) for row in rows)
+        step = LoopExecution(LoopOp.CORE, token_rows, {}, {}, graphs)
+        step.ordered = token_rows
+        step.model_payload = DecodeTokenBatch(self.decode_kv)
+        yield step
+
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         model._exit_kv = _OuroExitKV.bind(vllm_config, model, device)
         self.batched_attention = model._exit_kv is not None
+        if model._prefill_layouts:
+            mode = loop_graph_mode(vllm_config.compilation_config)
+            if (
+                not self.batched_attention
+                or mode is None
+                or mode.mixed_mode() is not CUDAGraphMode.PIECEWISE
+                or vllm_config.lora_config is not None
+            ):
+                raise ValueError(
+                    "ouro_prefill_graph_layouts requires batched Ouro PIECEWISE prefill"
+                )
+            sizes, _ = loop_capture_sizes(vllm_config, mode)
+            missing = model._prefill_layouts.keys() - set(sizes)
+            if missing:
+                raise ValueError(
+                    f"Ouro prefill layout totals {sorted(missing)} need matching graph buckets"
+                )
         model._batch_prompt_projections = (
             self.batched_attention
             and getattr(model.config, "hidden_size", None) == 2048
@@ -126,10 +147,12 @@ class _OuroModelState(DefaultModelState):
                 layer.batch_prompt_down = (
                     projection.bias is None and projection.weight.is_contiguous()
                 )
-        # Unqualified singleton requests use their native, unpadded attention geometry.
-        model.rlt_graph_warmup = self.batched_attention
+        # The per-op warmup bypasses MRv2's dummy LoRA mappings. Use eager
+        # passes with live mappings on LoRA-enabled workers.
+        model.rlt_graph_warmup = self.batched_attention and vllm_config.lora_config is None
         self._split_workspace = {}
         self.decode_kv = None
+        self._conditional_capture_failed = False
 
     def persistent_metadata_buffers(self, attn_groups):
         # These are scratch outputs. All passes use the same worker stream, and

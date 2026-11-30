@@ -99,7 +99,14 @@ class DecodeTokenBatch:
             def advance(x, remaining, depths, depth=depth):
                 value = run_pass(x, positions, depth)
                 active = depths == steps - 1
-                result = value if depth == start else torch.where(active[:, None], value, x)
+                if depth != start:
+                    result = torch.where(active[:, None], value, x)
+                elif start > 0 and depth + 1 < steps:
+                    # A later per-pass replay can reuse this graph's output
+                    # storage before the exit mask reads it.
+                    result = value.clone()
+                else:
+                    result = value
                 if depth + 1 == steps:
                     return result, remaining.clone(), depths.clone()
                 hazard = model.model.early_exit_gate(value).float().sigmoid().view(-1)

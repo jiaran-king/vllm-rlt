@@ -8,6 +8,22 @@ from vllm_rlt.core.loop import LoopOp, LoopSpan
 from vllm_rlt.core.request import RequestState, SpanProgress
 
 
+class _LoraBatch:
+    """Adapter capacity of one scheduler plan, independent of resident requests."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.ids: set[int] = set()
+
+    def allows(self, request):
+        adapter = request.lora_request
+        return adapter is None or len(self.ids) < self.limit or adapter.lora_int_id in self.ids
+
+    def add(self, request):
+        if request.lora_request is not None:
+            self.ids.add(request.lora_request.lora_int_id)
+
+
 class SpanSelection:
     """Shared synchronous and asynchronous selection over the scheduler's live queues."""
 
@@ -41,6 +57,17 @@ class SpanSelection:
             ready
             and len(ready) == running
             and running <= min(self.max_num_seqs, self.max_num_scheduled_tokens)
+            and (
+                not self.max_loras
+                or len(
+                    {
+                        state.request.lora_request.lora_int_id
+                        for state, _ in ready
+                        if state.request.lora_request is not None
+                    }
+                )
+                <= self.max_loras
+            )
         ):
             work = ready[0][1]
             op, depth = work.next_op, work.next_depth
@@ -88,10 +115,13 @@ class SpanSelection:
                     1
                 ].next_depth
         selected = []
+        loras = _LoraBatch(self.max_loras) if self.max_loras else None
         budget = self.max_num_scheduled_tokens
         if first is not None:
             state, work = first
             selected.append((state, self._make_span(state.request, work, op)))
+            if loras is not None:
+                loras.add(state.request)
             budget -= work.count
         for state, work in ready:
             if work.next_op is not op or (first is not None and work is first[1]):
@@ -102,7 +132,11 @@ class SpanSelection:
                 continue
             if depth is not None and work.next_depth != depth:
                 continue
+            if loras is not None and not loras.allows(state.request):
+                continue
             selected.append((state, self._make_span(state.request, work, op)))
+            if loras is not None:
+                loras.add(state.request)
             budget -= work.count
         if depth is not None and (
             len(selected) == self.max_num_seqs or budget < self.max_num_scheduled_tokens
@@ -133,10 +167,14 @@ class SpanSelection:
             for state in () if self._decode_due else reserve:
                 if not budget or len(selected) == self.max_num_seqs:
                     break
-                if state.request.status == RequestStatus.RUNNING:
+                if state.request.status == RequestStatus.RUNNING and (
+                    loras is None or loras.allows(state.request)
+                ):
                     work = self.reservation.reserve(self, state, budget, selected)
                     if work is not None:
                         selected.append((state, self._make_span(state.request, work, op)))
+                        if loras is not None:
+                            loras.add(state.request)
                         budget -= work.count
             if waiting and budget and len(selected) < self.max_num_seqs:
                 running = sum(
@@ -145,9 +183,13 @@ class SpanSelection:
                 for state in waiting:
                     if running >= self.max_num_active_seqs or (throttle_prefills and running):
                         break
+                    if loras is not None and not loras.allows(state.request):
+                        continue
                     work = self.reservation.reserve(self, state, budget, selected)
                     if work is not None:
                         selected.append((state, self._make_span(state.request, work, op)))
+                        if loras is not None:
+                            loras.add(state.request)
                         budget -= work.count
                         running += 1
                         if not budget or len(selected) == self.max_num_seqs:
@@ -167,6 +209,7 @@ class SpanSelection:
 
     def _select_spans(self, throttle_prefills, *, reserved_only=False):
         selected: list[tuple[RequestState, LoopSpan]] = []
+        loras = _LoraBatch(self.max_loras) if self.max_loras else None
         selected_op = None
         selected_depth = None
         budget = self.max_num_scheduled_tokens
@@ -185,12 +228,16 @@ class SpanSelection:
             selected_op = work.next_op
             selected_depth = work.next_depth
             selected.append((state, self._make_span(state.request, work, selected_op)))
+            if loras is not None:
+                loras.add(state.request)
             budget -= work.count
 
         for state in self._schedule_candidates(throttle_prefills):
             if budget == 0 or len(selected) == self.max_num_seqs:
                 break
             if self.decode_pipeline and state.in_flight:
+                continue
+            if loras is not None and not loras.allows(state.request):
                 continue
             picked_depths = (
                 {first[1].next_depth} if first is not None and state is first[0] else set()
@@ -221,6 +268,8 @@ class SpanSelection:
 
                 span = self._make_span(state.request, work, op)
                 selected.append((state, span))
+                if loras is not None:
+                    loras.add(state.request)
                 selected_op = op
                 selected_depth = depth
                 picked_depths.add(span.depth)

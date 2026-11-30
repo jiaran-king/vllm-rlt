@@ -36,8 +36,9 @@ class LoopModelAdapter(Protocol):
 
 
 class LoopModelState(Protocol):
-    """Optional hooks are prepare_capture(runner, graphs), release_profile_capture(),
-    invalidate_input_storage(graphs) and on_kv_committed(num_blocks).
+    """Optional hooks include prepare_capture(runner, graphs),
+    capture_optional_graphs(runner, graphs, depth) after required capture,
+    release_profile_capture(), invalidate_input_storage(graphs) and on_kv_committed(num_blocks).
     """
 
     def capture_recipes(

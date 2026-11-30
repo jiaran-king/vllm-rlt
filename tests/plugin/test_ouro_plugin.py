@@ -479,6 +479,72 @@ def test_token_graph_preserves_exit_rows_and_gate_rounding(monkeypatch, singleto
     assert step.state == {}
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_staggered_ouro_exit_survives_shared_replay(monkeypatch, device):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.ouro import decode
+    from vllm_rlt.models.ouro.model import _OuroState
+
+    ids = torch.tensor([3, 16], device=device)
+    positions = torch.full_like(ids, 9)
+    initial = ids.float().unsqueeze(1)
+    model = SimpleNamespace(
+        config=SimpleNamespace(total_ut_steps=4),
+        model=SimpleNamespace(
+            early_exit_gate=lambda h: torch.where(h < 10, 0.0, -10.0),
+            layers=[
+                SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name="kv")))
+            ],
+        ),
+        _run_pass=lambda pos, hidden, depth, *, capture_kv: (hidden + 1, ()),
+    )
+    spans = tuple(LoopSpan(str(i), 9, 1, 1, exit_threshold=0.75, min_loops=2) for i in range(2))
+    mass = torch.tensor([0.5, 0.99], device=device)
+    monkeypatch.setattr(
+        decode, "get_forward_context", lambda: SimpleNamespace(slot_mapping={"kv": ids})
+    )
+    static_input = torch.zeros_like(initial)
+    borrowed_output = torch.empty_like(initial)
+    graph = None
+    if device == "cuda":
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            torch.add(static_input, 1, out=borrowed_output)
+    replays = []
+
+    def replay(variant, step, function, hidden, pos, **kwargs):
+        static_input.copy_(hidden)
+        if graph is None:
+            torch.add(static_input, 1, out=borrowed_output)
+        else:
+            graph.replay()
+        replays.append(variant[1])
+        return borrowed_output, ()
+
+    def run(execute):
+        batch = decode.DecodeTokenBatch(
+            SimpleNamespace(
+                depths_cpu=torch.empty(2, dtype=torch.int32, pin_memory=device == "cuda"),
+                stage_exit_slots=lambda *args: None,
+            )
+        )
+        states = {
+            span.request_id: {9: _OuroState(initial[i : i + 1], mass[i : i + 1])}
+            for i, span in enumerate(spans)
+        }
+        step = LoopExecution(LoopOp.CORE, spans, states, {}, SimpleNamespace(run=execute))
+        step.ordered = spans
+        output = batch.run(model, step, ids, positions)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        batch.resolve_samples(step, None)
+        return output.flatten().tolist(), list(step.exit_depths.values())
+
+    assert run(lambda variant, step, fn, *args, **kw: fn(*args)) == ([4, 19], [1, 3])
+    assert run(replay) == ([4, 19], [1, 3])
+    assert replays == [1, 2, 3]
+
+
 def test_ragged_prefill_capture_preserves_projection_splits_and_whole_prompt_buckets():
     pytest.importorskip("vllm")
     from vllm_rlt.models.ouro.metadata import _OuroModelState
@@ -504,12 +570,15 @@ def test_ragged_prefill_capture_preserves_projection_splits_and_whole_prompt_buc
         assert all(tuple(r.token_count for r in step.ordered) == expected for step in steps)
 
 
-def test_unit_query_prompt_tail_has_its_own_attention_group():
+@pytest.mark.parametrize("lora", [None, object()], ids=["no-lora", "lora"])
+def test_unit_query_prompt_tail_has_its_own_attention_group(lora):
     pytest.importorskip("vllm")
     from vllm_rlt.models.ouro_plugin import LoopOuroForCausalLM
 
     state = SimpleNamespace(batched_attention=True, decode_kv=None)
-    runner = SimpleNamespace(model_state=state, _loop_graphs=None)
+    runner = SimpleNamespace(
+        model_state=state, _loop_graphs=None, vllm_config=SimpleNamespace(lora_config=lora)
+    )
     spans = (
         LoopSpan("tail", 512, 1, 1, prefill=True),
         LoopSpan("long", 0, 128, 1, prefill=True),
@@ -517,10 +586,111 @@ def test_unit_query_prompt_tail_has_its_own_attention_group():
         LoopSpan("decode", 90, 1, 1),
     )
     groups = LoopOuroForCausalLM.execution_groups(runner, SimpleNamespace(spans=spans))
-    assert [g.spans for g in groups] == [spans[:1], spans[1:3], spans[3:]]
+    expected = [(span,) for span in spans] if lora else [spans[:1], spans[1:3], spans[3:]]
+    assert [g.spans for g in groups] == expected
 
 
-@pytest.mark.parametrize("mismatch", [None, "backend", "cpu", "arch", "rank", "dtype", "cache"])
+@pytest.mark.parametrize("layout", [{}, "", None, 8])
+def test_ragged_prefill_rejects_nonsequence_layout(monkeypatch, layout):
+    pytest.importorskip("vllm")
+    from vllm.model_executor.models.llama import LlamaForCausalLM
+
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
+
+    def init(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.model = SimpleNamespace()
+
+    monkeypatch.setattr(LlamaForCausalLM, "__init__", init)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(rope_parameters={}, hidden_size=8)),
+        additional_config={"ouro_prefill_graph_layouts": layout},
+    )
+    with pytest.raises(ValueError, match="ouro_prefill_graph_layouts requires a list"):
+        LoopOuroForCausalLM(vllm_config=config)
+
+
+@pytest.mark.parametrize("problem", ["eager", "missing-bucket", "lora", None])
+def test_explicit_ragged_layout_requires_a_usable_bucket(monkeypatch, problem):
+    pytest.importorskip("vllm")
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.models.ouro.metadata import _OuroModelState
+
+    monkeypatch.setattr(DefaultModelState, "__init__", lambda *_: None)
+    monkeypatch.setattr("vllm_rlt.models.ouro.metadata._OuroExitKV.bind", lambda *args: object())
+    model = SimpleNamespace(_prefill_layouts={126: (2, 124)}, config=SimpleNamespace())
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE if problem == "eager" else CUDAGraphMode.PIECEWISE,
+            prefill_cudagraph_capture_token_sizes=[128 if problem == "missing-bucket" else 126],
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=128, max_num_seqs=2),
+        model_config=SimpleNamespace(max_model_len=128),
+        lora_config=object() if problem == "lora" else None,
+    )
+    if problem:
+        match = "matching graph buckets" if problem == "missing-bucket" else "PIECEWISE prefill"
+        with pytest.raises(ValueError, match=match):
+            _OuroModelState(config, model, None, torch.device("cpu"))
+    else:
+        assert _OuroModelState(config, model, None, torch.device("cpu")).batched_attention
+
+
+@pytest.mark.parametrize("error", [torch.OutOfMemoryError, RuntimeError])
+def test_failed_conditional_capture_keeps_the_ordinary_ouro_graphs(monkeypatch, error):
+    pytest.importorskip("vllm")
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.core.loop import LoopLayout
+    from vllm_rlt.models.ouro.metadata import _OuroModelState
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
+    from vllm_rlt.worker.loop_graph import LoopCudaGraphs
+
+    calls = []
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: SimpleNamespace(synchronize=lambda: None))
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            prefill_cudagraph_capture_token_sizes=[],
+            decode_cudagraph_capture_request_sizes=[1, 2],
+            max_decode_cudagraph_capture_tokens=2,
+            max_cudagraph_capture_size=2,
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2, max_num_seqs=2),
+        model_config=SimpleNamespace(max_model_len=16),
+    )
+    graphs = LoopCudaGraphs(config, CUDAGraphMode.FULL)
+    state = object.__new__(_OuroModelState)
+    state.batched_attention = True
+    state.decode_kv = SimpleNamespace(if_else=object(), depths_cpu=object())
+    runner = SimpleNamespace(model_state=state, _loop_graphs=graphs)
+
+    def capture(runner, requests, tokens, prefill, depth, *, recipes=None):
+        calls.append((tokens, recipes is not None))
+        if recipes is None:
+            for d in range(depth):
+                graphs.entries[CUDAGraphMode.FULL, ("core", d), tokens] = object()
+        elif tokens == 2:
+            graphs.entries[CUDAGraphMode.FULL, ("decode_token",), tokens] = object()
+        else:
+            raise error("injected optional capture failure")
+
+    monkeypatch.setattr(graphs, "_warm_shape", capture)
+    graphs.warmup(runner, LoopLayout(4, False, False, True, early_exit=True))
+    assert calls == [(2, False), (1, False), (2, True), (1, True)]
+    assert graphs.warmed_up and graphs.full_decode_sizes == (1, 2)
+    assert len(graphs.entries) == 8
+    span = LoopSpan("decode", 8, 1, 0, exit_threshold=0.5)
+    (group,) = LoopOuroForCausalLM.execution_groups(
+        runner, SimpleNamespace(spans=(span,), finish_decode_batch=True)
+    )
+    assert group.spans == (span,) and group.payload is None
+
+
+@pytest.mark.parametrize(
+    "mismatch", [None, "backend", "cpu", "arch", "rank", "dtype", "cache", "lora"]
+)
 def test_ouro_batching_follows_loaded_attention_and_device(monkeypatch, mismatch):
     pytest.importorskip("vllm")
     from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
@@ -544,9 +714,11 @@ def test_ouro_batching_follows_loaded_attention_and_device(monkeypatch, mismatch
     model = SimpleNamespace(
         model=SimpleNamespace(layers=[SimpleNamespace(_cache=owners.__getitem__)]),
         config=SimpleNamespace(total_ut_steps=2),
+        _prefill_layouts={},
     )
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(world_size_across_dp=2 if mismatch == "rank" else 1),
+        lora_config=object() if mismatch == "lora" else None,
         model_config=SimpleNamespace(
             dtype=torch.float16 if mismatch == "dtype" else torch.bfloat16
         ),
@@ -559,11 +731,12 @@ def test_ouro_batching_follows_loaded_attention_and_device(monkeypatch, mismatch
     spans = tuple(LoopSpan(str(i), 8, 1, depth) for i, depth in enumerate((0, 1, 0)))
     plan = SimpleNamespace(spans=spans)
     groups = LoopOuroForCausalLM.execution_groups(runner, plan)
-    if mismatch is not None:
+    if mismatch not in (None, "lora"):
         assert [g.spans for g in groups] == [(s,) for s in spans]
         assert not model.rlt_graph_warmup and model._exit_kv is None
     else:
-        assert model.rlt_graph_warmup and model._exit_kv.owners == tuple(owners)
+        assert model.rlt_graph_warmup is (mismatch is None)
+        assert model._exit_kv.owners == tuple(owners)
         assert [g.spans for g in groups] == [(spans[0], spans[2]), (spans[1],)]
         state.decode_kv = object()
         (mixed,) = LoopOuroForCausalLM.execution_groups(runner, plan)

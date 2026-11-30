@@ -82,6 +82,8 @@ shared system prompts or multi-turn conversations. A later turn can reuse a
 completed prompt block. A generated block becomes reusable only after a
 checkpoint-depth request completes the block. Use `--no-enable-prefix-caching`
 to reproduce the cache-off W1–W7 measurements.
+Multi-pass Inkling with `loop_share_cache=true` runs without prefix reuse
+because each pass overwrites the previous pass's attention KV.
 
 For shallow-heavy queues where one-loop latency matters most, **C_mixed** replaces the last
 policy argument with `--rlt-boundary-policy coalesced --rlt-mixed-core
@@ -127,11 +129,16 @@ requests set `{"rlt_target_loops":4}`. For learned per-token exits set
 `vllm_xargs`. Batched recurrent attention requires one rank, BF16 model and KV,
 SM90 and loaded Triton attention implementations at every depth. Other
 configurations use singleton execution and native KV backfill.
+If conditional graph capture fails, Ouro serves with its ordinary per-pass
+graphs.
+Ouro with LoRA uses eager passes. Each prompt gets a separate physical
+prefill batch with its own adapter mapping.
 
 Both general presets infer their ordinary prefill layouts. For a workload with
 known ragged prompt splits, opt in with `ouro_prefill_graph_layouts` in
-`--additional-config`. Each list specifies the exact per-request token counts
-in a batch. Include its total in the prefill capture grid. For example,
+`--additional-config`. The option requires batched PIECEWISE prefill.
+Each list gives the exact per-request token counts in a batch. Include its
+total in the prefill capture grid. For example,
 `--additional-config '{"ouro_prefill_graph_layouts":[[2,124]]}'` uses a
 126-token bucket for the two-request split. Leave the option unset for general
 serving. To reuse completed prompt blocks across turns, replace

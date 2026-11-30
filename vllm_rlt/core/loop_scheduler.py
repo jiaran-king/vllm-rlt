@@ -50,6 +50,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         self.max_model_len = vllm_config.model_config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs
+        self.max_loras = vllm_config.lora_config.max_loras if vllm_config.lora_config else 0
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.max_num_scheduled_tokens = min(
             getattr(config, "max_num_scheduled_tokens", None) or self.max_num_batched_tokens,
@@ -73,6 +74,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             options.boundary_policy == "lockstep" and ordinary_tokens and self.layout.has_coda
         )
         self._ordinary = ordinary_tokens and self.layout.has_prelude and self.layout.has_coda
+        shared_pass_cache = shares_pass_cache(vllm_config.model_config)
         self.coalesce_boundaries = options.boundary_policy == "coalesced"
         if self.coalesce_boundaries and (
             not self._ordinary or self.finish_decode_token or self.batch_decode_coda
@@ -81,9 +83,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         self.boundary = BoundaryPolicy(self, vllm_config, options)
         self._decode_due = False
         if self.decode_pipeline and (
-            not self.self_speculation
-            or not config.async_scheduling
-            or shares_pass_cache(vllm_config.model_config)
+            not self.self_speculation or not config.async_scheduling or shared_pass_cache
         ):
             raise ValueError("rlt_decode_pipeline requires async self-speculation and per-pass KV")
         if self.self_speculation and not self.layout.has_coda:
@@ -94,20 +94,29 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         )
         if self.wavefront_prefill and (
             not self.layout.has_prelude
-            or shares_pass_cache(vllm_config.model_config)
+            or shared_pass_cache
             or not 1 <= self.prefill_chunk_size <= self.max_num_batched_tokens
         ):
             raise ValueError("rlt wavefront prefill requires per-pass Inkling KV and a valid chunk")
         self.log_stats = log_stats
         self.hash_block_size = hash_block_size or block_size
+        prefix_caching = vllm_config.cache_config.enable_prefix_caching
+        if prefix_caching and shared_pass_cache and self.layout.num_loops > 1:
+            # A cached prefix contains the donor's final-pass KV. A cold
+            # prefill needs the KV written by the pass that is currently running.
+            logger.info("RLT prefix caching is disabled for multi-pass shared KV")
+            prefix_caching = False
         self.kv = KVCacheManager(
             kv_cache_config,
             self.max_model_len,
             block_size,
             self.hash_block_size,
-            enable_caching=vllm_config.cache_config.enable_prefix_caching,
+            enable_caching=prefix_caching,
             log_stats=log_stats,
         )
+        self._needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
+        self._request_counts_changed = False
+        self._reported_kv_usage = self.kv.usage if log_stats else 0.0
         self.reservation = KVReservation(self.kv, self._ordinary)
         self._states: dict[str, RequestState] = {}
         self._schedule_step = 0
@@ -137,6 +146,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             return
         self._decode_frame = None
         self._states[request.request_id] = RequestState(request)
+        self._request_counts_changed = True
 
     def _new_output(self, op):
         output = LoopSchedulerOutput.make_empty()
@@ -226,6 +236,8 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             )
         if submissions:
             self._in_flight[output.step_id] = submissions
+        if self._needs_kv_cache_zeroing:
+            output.new_block_ids_to_zero = self.kv.take_new_block_ids() or None
         output.total_num_scheduled_tokens = total
         output.iteration_details = IterationDetails(
             num_prefill_requests=context_requests,
@@ -265,6 +277,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         request.num_computed_tokens = 0
         request.status = RequestStatus.PREEMPTED
         request.num_preemptions += 1
+        self._request_counts_changed = True
 
     @staticmethod
     def _append_cached_request(
@@ -300,7 +313,33 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             work.next_op = LoopOp.CORE
 
     def update_from_output(self, scheduler_output, model_runner_output):
-        submissions = self._in_flight.pop(scheduler_output.step_id, ())
+        submissions = self._in_flight.get(scheduler_output.step_id, ())
+        op = scheduler_output.op
+        exit_depths = (
+            model_runner_output.exit_depths
+            if isinstance(model_runner_output, LoopModelRunnerOutput)
+            else ()
+        )
+        if exit_depths:
+            if len(exit_depths) != len(submissions):
+                raise RuntimeError("rlt exit results do not match the submitted spans")
+            # Validate the entire receipt before advancing or publishing any row.
+            for receipt, (state, work, span, _) in zip(exit_depths, submissions, strict=True):
+                if receipt is None or state.request.status > RequestStatus.PREEMPTED:
+                    continue
+                if (
+                    op is not LoopOp.CORE
+                    or not span.depth <= receipt < work.depth_limit
+                    or (receipt != span.depth and not scheduler_output.finish_decode_batch)
+                    or (
+                        receipt + 1 < work.depth_limit
+                        and (not span.check_exit or receipt + 1 < span.min_loops)
+                    )
+                ):
+                    raise RuntimeError(
+                        f"rlt invalid exit depth {receipt + 1} for request {span.request_id}"
+                    )
+        self._in_flight.pop(scheduler_output.step_id, None)
         grouped, self._rejected_by_client = self._rejected_by_client, defaultdict(list)
         token_rows = (
             dict(zip(model_runner_output.req_ids, model_runner_output.sampled_token_ids))
@@ -312,15 +351,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             if model_runner_output.logprobs is not None
             else {}
         )
-        exit_depths = (
-            model_runner_output.exit_depths
-            if isinstance(model_runner_output, LoopModelRunnerOutput)
-            else ()
-        )
         draft_tokens = getattr(model_runner_output, "draft_tokens", None) or {}
-        if exit_depths and len(exit_depths) != len(submissions):
-            raise RuntimeError("rlt exit results do not match the submitted spans")
-        op = scheduler_output.op
         for index, (state, work, span, advanced) in enumerate(submissions):
             request = state.request
             # A submitted state is retained (also on abort) until its last receipt.
@@ -330,22 +361,13 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
                 continue
 
             assert op is not None
+            receipt = exit_depths[index] if exit_depths else None
             if op is LoopOp.CORE:
-                receipt = exit_depths[index] if exit_depths else None
-                if (
-                    receipt is not None
-                    and receipt != span.depth
-                    and not (
-                        scheduler_output.finish_decode_batch
-                        and span.depth < receipt < work.depth_limit
-                    )
-                ):
-                    raise RuntimeError("rlt exit depth exceeds the submitted CORE work")
                 work.completed_depth = span.depth if receipt is None else receipt
             if advanced:
                 # Async submission already advanced this nonterminal ordinary op.
                 continue
-            exited = bool(exit_depths) and exit_depths[index] is not None
+            exited = receipt is not None
             if span.draft_coda:
                 work.draft_token = draft_tokens.get(span.request_id)
                 if work.draft_token is None:
@@ -430,10 +452,16 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         }
         self._finished_by_client.clear()
         cache_stats = self.kv.prefix_cache_stats
-        if cache_stats and (
-            cache_stats.requests or cache_stats.preempted_requests or cache_stats.reset
+        if self.log_stats and (
+            self._request_counts_changed
+            or scheduler_output.scheduled_new_reqs
+            or self.kv.usage != self._reported_kv_usage
+            or (
+                cache_stats
+                and (cache_stats.requests or cache_stats.preempted_requests or cache_stats.reset)
+            )
         ):
-            # Report each admission once, including chunks without sampled output.
+            # A gauge-only snapshot drains no additional prefix observations.
             client = next(iter(results), 0)
             if client not in results:
                 results[client] = EngineCoreOutputs()
@@ -473,6 +501,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             return
         self.kv.free(request)
         self._states.pop(request.request_id)
+        self._request_counts_changed = True
         if state.known_to_worker:
             self._finished.add(request.request_id)
         if self._include_finished_set:
@@ -489,6 +518,7 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
             state = self._states.get(request_id)
             if state is not None and not state.request.is_finished():
                 state.request.status = finished_status
+                self._request_counts_changed = True
                 finished.append(state.request)
                 self._release_finished(state)
         return finished
@@ -541,10 +571,12 @@ class LoopScheduler(SpanSelection, SchedulerInterface):
         if not self.log_stats:
             return None
         running, waiting = self.get_request_counts()
+        self._request_counts_changed = False
+        self._reported_kv_usage = self.kv.usage
         return SchedulerStats(
             num_running_reqs=running,
             num_waiting_reqs=waiting,
-            kv_cache_usage=self.kv.usage,
+            kv_cache_usage=self._reported_kv_usage,
             prefix_cache_stats=self.kv.make_prefix_cache_stats(),
         )
 

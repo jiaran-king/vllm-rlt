@@ -20,6 +20,7 @@ def scheduler_factory():
         async_scheduling=False,
         *,
         prefix=False,
+        share_cache=False,
         wavefront=False,
         ouro=False,
         speculate=False,
@@ -41,12 +42,15 @@ def scheduler_factory():
         include_finished_set=False,
         silu_and_mul=False,
         log_stats=False,
+        max_loras=None,
+        mixed_kv=False,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
             num_loop_passes=3,
             num_hidden_layers=24,
             loop_config={"is_varloop": True, "core_start": 6, "core_end": 6 + core_layers},
+            loop_share_cache=share_cache,
         )
         if ouro:
             text = SimpleNamespace(model_type="ouro", total_ut_steps=4)
@@ -68,7 +72,7 @@ def scheduler_factory():
             ),
             speculative_config=None,
             kv_transfer_config=None,
-            lora_config=None,
+            lora_config=SimpleNamespace(max_loras=max_loras) if max_loras else None,
             scheduler_config=SimpleNamespace(
                 max_num_seqs=max_num_seqs,
                 max_num_batched_tokens=token_budget,
@@ -94,12 +98,22 @@ def scheduler_factory():
                 "rlt_compact_mixed_core": compact,
             },
         )
-        spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
-        group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+        spec = AttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16 if mixed_kv else torch.float16,
+        )
+        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
+        if mixed_kv:
+            fp8 = AttentionSpec(
+                block_size=4, num_kv_heads=2, head_size=64, dtype=torch.float8_e4m3fn
+            )
+            groups.append(KVCacheGroup.from_layers({"fp8": FullAttentionManager.layer_config(fp8)}))
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         return scheduler_cls(
             config,
-            KVCacheConfig(num_blocks, [], [group]),
+            KVCacheConfig(num_blocks, [], groups),
             None,
             4,
             4,
@@ -117,9 +131,11 @@ def request(
     prompt=None,
     block_hasher=None,
     threshold=None,
+    min_loops=None,
     max_loops=None,
     max_tokens=3,
     stop_token_ids=None,
+    lora_request=None,
 ):
     from vllm import SamplingParams
 
@@ -130,6 +146,8 @@ def request(
         extra_args["rlt_target_loops"] = loops
     if threshold is not None:
         extra_args["rlt_exit_threshold"] = threshold
+    if min_loops is not None:
+        extra_args["rlt_min_loops"] = min_loops
     if max_loops is not None:
         extra_args["rlt_max_loops"] = max_loops
     return LoopRequest(
@@ -143,6 +161,7 @@ def request(
         ),
         pooling_params=None,
         block_hasher=block_hasher,
+        lora_request=lora_request,
     )
 
 
@@ -182,6 +201,91 @@ def test_decode_token_receipt_uses_committed_depth_and_request_limit(scheduler_f
             ),
         )
         assert work.completed_depth == depth and req.is_finished()
+
+
+@pytest.mark.parametrize("adaptive", [False, True], ids=["fixed", "min-four"])
+def test_shallow_decode_receipt_cannot_commit_or_publish(scheduler_factory, adaptive):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(ouro=True, prefix=True)
+    prompt = [1, 2, 3, 4]
+    policy = dict(threshold=0.35, min_loops=4, max_loops=4) if adaptive else dict(loops=4)
+    donor = request("donor", prompt=prompt, block_hasher=hasher, max_tokens=5, **policy)
+    reader = request("reader", prompt=prompt + [42] * 5, block_hasher=hasher)
+    scheduler.add_request(donor)
+    while donor.num_computed_tokens < 7:
+        plan = scheduler.schedule()
+        if plan.finish_decode_batch:
+            scheduler.update_from_output(
+                plan,
+                LoopModelRunnerOutput(
+                    req_ids=["donor"], sampled_token_ids=[[42]], exit_depths=(3,)
+                ),
+            )
+        else:
+            complete(scheduler, plan)
+    plan = scheduler.schedule()
+    assert plan.finish_decode_batch and plan.spans[0].token_end == 8
+
+    def submit(depth):
+        return scheduler.update_from_output(
+            plan,
+            LoopModelRunnerOutput(
+                req_ids=["donor"], sampled_token_ids=[[42]], exit_depths=(depth,)
+            ),
+        )
+
+    with pytest.raises(RuntimeError, match="invalid exit depth 1 for request donor"):
+        submit(0)
+    assert (donor.num_computed_tokens, donor.num_output_tokens) == (7, 4)
+    assert scheduler.kv.get_computed_blocks(reader)[1] == 4
+    assert submit(3)[0].outputs[0].new_token_ids == [42]
+    assert scheduler.kv.get_computed_blocks(reader)[1] == 8
+
+
+@pytest.mark.parametrize("ouro", [True, False], ids=["ouro", "inkling"])
+def test_lora_limit_defers_only_distinct_adapters(scheduler_factory, ouro):
+    from vllm.lora.request import LoRARequest
+
+    scheduler = scheduler_factory(ouro=ouro, max_loras=1)
+    a = LoRARequest("a", 1, "/adapters/a")
+    b = LoRARequest("b", 2, "/adapters/b")
+    rows = [
+        request(name, lora_request=adapter, max_tokens=2)
+        for name, adapter in (("first", a), ("deferred", b), ("same", a), ("base", None))
+    ]
+    for row in rows:
+        scheduler.add_request(row)
+    first = scheduler.schedule()
+    assert [req.req_id for req in first.scheduled_new_reqs] == ["first", "same", "base"]
+    complete(scheduler, first)
+    adapters = {row.request_id: row.lora_request for row in rows}
+    for _ in range(24):
+        if all(row.is_finished() for row in rows):
+            break
+        plan = scheduler.schedule()
+        assert plan.spans
+        assert len({adapters[r] for r in plan.num_scheduled_tokens} - {None}) <= 1
+        complete(scheduler, plan)
+    assert [list(row.output_token_ids) for row in rows] == [[42, 42]] * len(rows)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["same-dtype", "mixed-dtype"])
+def test_scheduler_zeroes_new_kv_blocks_only_on_the_allocating_plan(scheduler_factory, mixed):
+    scheduler = scheduler_factory(ouro=True, mixed_kv=mixed)
+    scheduler.add_request(request("prompt"))
+    first = scheduler.schedule()
+    block_ids = [i for group in first.scheduled_new_reqs[0].block_ids for i in group]
+    assert first.new_block_ids_to_zero == (block_ids if mixed else None)
+    assert scheduler.kv.take_new_block_ids() == []
+    complete(scheduler, first)
+    next_pass = scheduler.schedule()
+    assert next_pass.new_block_ids_to_zero is None
 
 
 def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(scheduler_factory):
@@ -539,18 +643,24 @@ def test_prefix_hit_requires_the_final_op(scheduler_factory):
 
 
 @pytest.mark.parametrize(
-    ("ouro", "loops", "threshold", "expected_hit"),
-    [(False, 3, None, 8), (False, 1, None, 4), (True, 4, None, 8), (True, None, 0.35, 4)],
+    ("ouro", "share_cache", "loops", "threshold", "expected_hit"),
+    [
+        (False, False, 3, None, 8),
+        (False, True, 3, None, 0),
+        (False, False, 1, None, 4),
+        (True, False, 4, None, 8),
+        (True, False, None, 0.35, 4),
+    ],
 )
 def test_next_turn_reuses_only_full_depth_committed_decode(
-    scheduler_factory, ouro, loops, threshold, expected_hit
+    scheduler_factory, ouro, share_cache, loops, threshold, expected_hit
 ):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 
     init_none_hash(sha256)
     hasher = get_request_block_hasher(4, sha256)
-    scheduler = scheduler_factory(prefix=True, ouro=ouro, log_stats=True)
+    scheduler = scheduler_factory(prefix=True, ouro=ouro, share_cache=share_cache, log_stats=True)
     prompt = [1, 2, 3, 4]
     donor = request(
         "first", loops, prompt=prompt, max_tokens=5, threshold=threshold, block_hasher=hasher
@@ -560,27 +670,33 @@ def test_next_turn_reuses_only_full_depth_committed_decode(
     while not donor.is_finished():
         plan = scheduler.schedule()
         if plan.spans[0].token_end == 8:
-            assert scheduler.kv.get_computed_blocks(second)[1] == 4
+            assert scheduler.kv.get_computed_blocks(second)[1] == (0 if share_cache else 4)
         complete(scheduler, plan)
     assert scheduler.kv.get_computed_blocks(second)[1] == expected_hit
     scheduler.add_request(second)
     receipts = []
     admissions = []
     while not second.is_finished():
-        output = complete(scheduler, scheduler.schedule()).get(0)
+        plan = scheduler.schedule()
+        if plan.scheduled_new_reqs:
+            assert plan.spans[0].token_start == expected_hit
+        output = complete(scheduler, plan).get(0)
         if output is not None:
             if output.scheduler_stats is not None:
-                admissions.append(output.scheduler_stats.prefix_cache_stats)
+                stats = output.scheduler_stats.prefix_cache_stats
+                if stats.requests:
+                    admissions.append(stats)
             receipts.extend(row.prefill_stats for row in output.outputs)
-    (stats,) = admissions
-    assert (stats.requests, stats.queries, stats.hits) == (1, 10, expected_hit)
+    assert [(s.requests, s.queries, s.hits) for s in admissions] == (
+        [] if share_cache else [(1, 10, expected_hit)]
+    )
     first, *rest = receipts
     assert (first.num_prompt_tokens, first.num_local_cached_tokens, first.num_computed_tokens) == (
         10,
         expected_hit,
         10 - expected_hit,
     )
-    assert first.num_cache_creation_tokens == 8 - expected_hit
+    assert first.num_cache_creation_tokens == (0 if share_cache else 8 - expected_hit)
     assert rest == [None, None]
 
 
@@ -624,7 +740,8 @@ def test_ouro_single_receipt_publishes_only_reusable_prefixes(
                 req_ids=["donor"], sampled_token_ids=[[42]], exit_depths=(receipt,)
             ),
         )[0]
-        assert result.scheduler_stats is None
+        if result.scheduler_stats is not None:
+            assert result.scheduler_stats.prefix_cache_stats.requests == 0
         assert donor.num_computed_tokens == position + 1
 
     # The last adaptive receipt ran four passes, but earlier positions in its block exited.
@@ -636,11 +753,25 @@ def test_ouro_single_receipt_publishes_only_reusable_prefixes(
     assert (stats.requests, stats.queries, stats.hits) == (1, 10, expected_hit)
     while not reader.is_finished():
         result = complete(scheduler, scheduler.schedule()).get(0)
-        if result is not None:
-            assert result.scheduler_stats is None
+        if result is not None and result.scheduler_stats is not None:
+            assert result.scheduler_stats.prefix_cache_stats.requests == 0
     (row,) = result.outputs
     assert row.prefill_stats.num_local_cached_tokens == expected_hit
     assert row.prefill_stats.num_computed_tokens == 10 - expected_hit
+
+
+def test_request_and_kv_gauges_clear_when_the_last_request_finishes(scheduler_factory):
+    scheduler = scheduler_factory(prefix=True, log_stats=True)
+    row = request("measured", max_tokens=2)
+    scheduler.add_request(row)
+    snapshots = []
+    while not row.is_finished():
+        result = complete(scheduler, scheduler.schedule()).get(0)
+        if result is not None and result.scheduler_stats is not None:
+            snapshots.append(result.scheduler_stats)
+    assert snapshots[0].num_running_reqs == 1 and snapshots[0].kv_cache_usage > 0
+    assert (snapshots[-1].num_running_reqs, snapshots[-1].kv_cache_usage) == (0, 0.0)
+    assert [stats.prefix_cache_stats.requests for stats in snapshots] == [1, 0]
 
 
 def test_sparse_hybrid_cache_retains_discovered_shared_prefix(scheduler_factory):
