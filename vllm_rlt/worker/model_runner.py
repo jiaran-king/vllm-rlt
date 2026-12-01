@@ -1,7 +1,11 @@
 """Execute loop steps through the existing MRv2 worker and input builders."""
 
 from collections import defaultdict, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
+from functools import wraps
+from threading import RLock
 
 import numpy as np
 import torch
@@ -12,8 +16,10 @@ from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
+from vllm.v1.worker.gpu import buffer_utils
+from vllm.v1.worker.gpu import model_runner as mrv2
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool, set_default_max_concurrency
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.workspace import lock_workspace
@@ -31,10 +37,61 @@ from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_ex
 
 logger = init_logger("vllm.rlt.loop_model_runner")
 
+_runner_uva_capacity = ContextVar("rlt_runner_uva_capacity", default=None)
+_uva_default_lock = RLock()
+
+
+def _uva_constructor(init):
+    @wraps(init)
+    def allocate(*args, **kwargs):
+        with _uva_default_lock:
+            capacity = _runner_uva_capacity.get()
+            previous = buffer_utils._DEFAULT_MAX_CONCURRENCY
+            if capacity is None or capacity == previous:
+                return init(*args, **kwargs)
+            set_default_max_concurrency(capacity)
+            try:
+                return init(*args, **kwargs)
+            finally:
+                set_default_max_concurrency(previous)
+
+    return allocate
+
+
+def _set_native_uva_default(n):
+    with _uva_default_lock:
+        set_default_max_concurrency(n)
+
+
+def _set_batch_uva_default(n):
+    if _runner_uva_capacity.get() is None:
+        _set_native_uva_default(n)
+
+
+# These are the pin's two default readers and its only runner-side setter.
+# Scope the override to allocation so runners can interleave model/KV setup.
+UvaBufferPool.__init__ = _uva_constructor(UvaBufferPool.__init__)
+buffer_utils.StagedWriteTensor.__init__ = _uva_constructor(buffer_utils.StagedWriteTensor.__init__)
+buffer_utils.set_default_max_concurrency = _set_native_uva_default
+mrv2.set_default_max_concurrency = _set_batch_uva_default
+
+
+@contextmanager
+def _loop_uva_defaults(capacity):
+    token = _runner_uva_capacity.set(capacity)
+    try:
+        yield
+    finally:
+        _runner_uva_capacity.reset(token)
+
 
 class LoopModelRunner(GPUModelRunner):
     def __init__(self, vllm_config, device, graph_mode):
-        super().__init__(vllm_config, device)
+        layout = LoopLayout.from_model_config(vllm_config.model_config)
+        stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
+        self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
+        with _loop_uva_defaults(self._uva_capacity):
+            super().__init__(vllm_config, device)
         self._loop_graphs = (
             LoopCudaGraphs(vllm_config, graph_mode)
             if graph_mode not in (None, CUDAGraphMode.NONE)
@@ -44,7 +101,6 @@ class LoopModelRunner(GPUModelRunner):
         self._draft_states: dict[str, dict[int, object]] = {}
         self._loop_completion: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
         self._prepared_batch: PreparedBatch | None = None
-        self._uva_capacity = max(2, vllm_config.max_concurrent_batches)
         self._uva_pending: deque[torch.cuda.Event] = deque()
         self._uva_current: torch.cuda.Event | None = None
         self._uva_current_recorded = False
@@ -99,6 +155,14 @@ class LoopModelRunner(GPUModelRunner):
             raise ValueError(
                 "RLT CORE packing requires TP=1 with routed-experts reporting disabled"
             )
+
+    def load_model(self, *args, **kwargs):
+        with _loop_uva_defaults(self._uva_capacity):
+            return super().load_model(*args, **kwargs)
+
+    def initialize_kv_cache(self, *args, **kwargs):
+        with _loop_uva_defaults(self._uva_capacity):
+            return super().initialize_kv_cache(*args, **kwargs)
 
     def _needs_loop_graph_capture(self):
         graphs = self._loop_graphs

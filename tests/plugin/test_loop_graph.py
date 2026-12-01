@@ -1350,6 +1350,8 @@ def test_merged_core_stages_both_routes_in_one_transfer(monkeypatch, prefill_cou
 )
 def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, first_op, early):
     pytest.importorskip("vllm")
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu import buffer_utils
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
@@ -1358,8 +1360,18 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
     calls = []
-    event_ids = iter(range(2))
+    capacity = 10
+    event_ids = iter(range(capacity))
     stream = object()
+    retired = set()
+    last_reader = {}
+    latest = None
+
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
+    monkeypatch.setattr(buffer_utils, "is_pin_memory_available", lambda: False)
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    dense = buffer_utils.UvaBufferPool(1, torch.int32, capacity)
+    sparse = buffer_utils.UvaBackedTensor(1, torch.int32, capacity)
 
     class Event:
         def __init__(self, *, blocking):
@@ -1368,9 +1380,11 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
 
         def record(self, actual_stream):
             assert actual_stream is stream
+            self.forward = latest
             calls.append(("record", self.event_id))
 
         def synchronize(self):
+            retired.add(self.forward)
             calls.append(("wait", self.event_id))
 
     monkeypatch.setattr(torch.cuda, "Event", Event)
@@ -1382,6 +1396,19 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
         return {}
 
     def execute_model(self, plan, **kwargs):
+        nonlocal latest
+        latest = plan
+        # Block counts rotate every step. Admission mirrors can retain a view
+        # across steps and start at a different slot after construction.
+        dense_ptr = dense.copy_to_uva([plan]).data_ptr()
+        if dense_ptr in last_reader:
+            assert last_reader[dense_ptr] in retired
+        last_reader[dense_ptr] = plan
+        if plan % 2 == 0:
+            sparse.copy_to_uva()
+            if sparse.gpu.data_ptr() in last_reader:
+                assert last_reader[sparse.gpu.data_ptr()] in retired
+        last_reader[sparse.gpu.data_ptr()] = plan
         if plan == 0:
             model_state.prepare_inputs(None, None)
         calls.append(("submit", plan))
@@ -1392,7 +1419,7 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
     runner.model = object()
     runner.ubatch_runner = None
     runner._early_uva_release = True
-    runner._uva_capacity = 2
+    runner._uva_capacity = capacity
     runner._uva_pending = deque()
     runner._uva_current = None
 
@@ -1407,15 +1434,17 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
     )
     assert calls == prefix
 
-    runner._submit_forward(1)
-    runner._submit_forward(2)
-
-    assert calls == prefix + ([] if early else [("record", 0)]) + [
-        ("submit", 1),
-        ("record", 1),
-        ("wait", 0),
-        ("submit", 2),
-    ]
+    # Submit more than two complete turns. Events follow physical forwards,
+    # including the Coda whose sampling reads the same main-stream inputs.
+    for submission in range(1, 2 * capacity + 2):
+        calls.clear()
+        runner._submit_forward(submission)
+        expected = []
+        if submission != 1 or not early:
+            expected.append(("record", (submission - 1) % capacity))
+        if submission >= capacity:
+            expected.append(("wait", submission % capacity))
+        assert calls == [*expected, ("submit", submission)]
 
 
 @pytest.mark.parametrize(
