@@ -3,6 +3,7 @@
 from collections import defaultdict
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import groupby
 from operator import attrgetter
 from types import MethodType
@@ -480,7 +481,6 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             self._rlt_uniform_decode_plan = True
         if step.fused_token:
             try:
-                step.op = LoopOp.PRELUDE
                 return self._forward_step(step, input_ids, positions, inputs_embeds)
             finally:
                 step.op = LoopOp.CODA
@@ -488,7 +488,6 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
 
     def _forward_step(self, step: LoopExecution, input_ids, positions, inputs_embeds):
         model = self.model
-        core = model.loop_core
         # Within the scaling floor the native formula yields exactly 1.
         # The prologue already has an unscaled branch with the same rounding.
         floor = model.config.log_scaling_n_floor
@@ -516,6 +515,68 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         if workspace is not None and conv_metadata(model.layers[0].conv_state) is not None:
             plan = workspace.plan(positions.numel())
 
+        if (
+            step.fused_token
+            and step.graphs is not None
+            and inputs_embeds is None
+            and input_ids is not None
+            and not step.merged_core
+            and step.graphs.mode_for(step) is CUDAGraphMode.FULL
+        ):
+            end_depth = step.core_end_depth
+            assert end_depth is not None
+            return step.graphs.run(
+                ("fused_token", end_depth, tuple(plan), scale_tau),
+                step,
+                partial(self._run_fused_token, end_depth=end_depth, plan=plan, scale_tau=scale_tau),
+                input_ids,
+                positions,
+                mode=CUDAGraphMode.FULL,
+                stack_input_blocks=0,
+                stack_output_blocks=0,
+                fallback=lambda ids, pos: self._forward_stages(
+                    step, ids, pos, None, scale_tau, plan
+                ),
+            )
+        return self._forward_stages(step, input_ids, positions, inputs_embeds, scale_tau, plan)
+
+    def _new_token_stack(self, input_ids, inputs_embeds=None):
+        if inputs_embeds is None:
+            inputs_embeds = self.model.embed_input_ids(input_ids)
+        stack = inputs_embeds.new_empty((self.model._max_loop_blocks() + 1, *inputs_embeds.shape))
+        stack[0].copy_(inputs_embeds)
+        return stack
+
+    def _run_fused_token(self, input_ids, positions, *, end_depth, plan, scale_tau):
+        model = self.model
+        core = model.loop_core
+        tau = model._log_scaling_tau(positions) if scale_tau else None
+        stack = self._new_token_stack(input_ids)
+
+        def run(layers, depth, blocks, inputs, bank, next_layer):
+            return self._run_layers(
+                layers, depth, stack, blocks, inputs, bank, next_layer, 0, positions, tau, plan
+            )
+
+        blocks, inputs = run(range(core.start), 0, 0, None, None, core.start)
+        state = _InklingState(stack, stack[blocks].clone(), inputs, None, blocks, blocks)
+        for depth in range(end_depth + 1):
+            prelude_dests = state.inputs if state.bank is not None else None
+            state.num_blocks, state.inputs = run(
+                core, depth, state.num_blocks, state.inputs, state.bank, core.stop
+            )
+            if depth < end_depth:
+                self._continue_core(state, prelude_dests)
+        state.bank = None
+        stop = len(model.layers)
+        _, inputs = run(range(core.stop, stop), 0, state.num_blocks, state.inputs, None, stop)
+        return inputs[0]
+
+    def _forward_stages(self, step, input_ids, positions, inputs_embeds, scale_tau, plan):
+        model = self.model
+        core = model.loop_core
+        if step.fused_token:
+            step.op = LoopOp.PRELUDE
         prepared = step.prepared_batch
         if prepared is not None and not prepared.keep_model_state:
             prepared = None
@@ -523,10 +584,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             if prepared is not None and not step.fused_token:
                 prepared.unpack_state()
             step.graph_stack = None
-            if inputs_embeds is None:
-                inputs_embeds = model.embed_input_ids(input_ids)
-            stack = inputs_embeds.new_empty((model._max_loop_blocks() + 1, *inputs_embeds.shape))
-            stack[0].copy_(inputs_embeds)
+            stack = self._new_token_stack(input_ids, inputs_embeds)
             blocks, inputs = self._execute_layers(
                 step,
                 range(core.start),
