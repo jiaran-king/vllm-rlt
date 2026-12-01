@@ -668,7 +668,8 @@ class LoopModelRunner(GPUModelRunner):
                 and self.ubatch_runner is None
                 and not getattr(self.model, "rlt_core_samples", False)
             ):
-                # The Inkling model state signals after enqueuing the input readers.
+                # Inkling signals after enqueuing the UVA readers. Each CORE
+                # depth then reads device positions and attention buffers.
                 step.release_uva_inputs = self._record_uva_completion
         return super().execute_model(scheduler_output, *args, **kwargs)
 
@@ -826,20 +827,39 @@ class LoopModelRunner(GPUModelRunner):
                         len(spans),
                         sum(span.token_count for span in spans),
                     )
-        # Worker request/block deltas apply once even when several groups execute.
+        end_depth = scheduler_output.core_end_depth if op is LoopOp.CORE else None
+        split_chain = end_depth is not None and (
+            len(groups) != 1 or compact_core or not getattr(self.model, "rlt_chained_core", False)
+        )
+        forwards = groups.items()
+        if split_chain:
+            forwards = (
+                (
+                    key,
+                    [
+                        replace(span, depth=depth, last_core=depth == end_depth and span.last_core)
+                        for span in spans
+                    ],
+                )
+                for depth in range(scheduler_output.spans[0].depth, end_depth + 1)
+                for key, spans in groups.items()
+            )
+
+        # Worker request/block deltas apply once across forwards in a dispatch.
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
-        for index, (key, spans) in enumerate(groups.items()):
+        for index, (key, spans) in enumerate(forwards):
             group_output = scheduler_output
-            if len(groups) > 1:
+            if len(groups) > 1 or split_chain:
                 counts: dict[str, int] = defaultdict(int)
                 for span in spans:
                     counts[span.request_id] += span.token_count
                 group_output = replace(
                     scheduler_output,
                     spans=tuple(spans),
+                    core_end_depth=None,
                     num_scheduled_tokens=dict(counts),
                     total_num_scheduled_tokens=sum(span.token_count for span in spans),
                     scheduled_new_reqs=scheduler_output.scheduled_new_reqs if index == 0 else [],
@@ -849,6 +869,10 @@ class LoopModelRunner(GPUModelRunner):
                         else CachedRequestData.make_empty()
                     ),
                     finished_req_ids=scheduler_output.finished_req_ids if index == 0 else set(),
+                    preempted_req_ids=scheduler_output.preempted_req_ids if index == 0 else None,
+                    free_encoder_mm_hashes=(
+                        scheduler_output.free_encoder_mm_hashes if index == 0 else []
+                    ),
                     new_block_ids_to_zero=(
                         scheduler_output.new_block_ids_to_zero if index == 0 else None
                     ),
@@ -859,6 +883,8 @@ class LoopModelRunner(GPUModelRunner):
             step = LoopExecution(
                 op, tuple(spans), self._loop_states, self._draft_states, self._loop_graphs
             )
+            if not split_chain:
+                step.core_end_depth = end_depth
             step.explicit_positions = (
                 mixed_prefill
                 or (compact_core and mixed_decode)

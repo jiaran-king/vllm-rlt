@@ -49,6 +49,7 @@ class LoopExecution:
     state: dict[str, dict[int, object]]
     draft_state: dict[str, dict[int, object]]
     graphs: LoopCudaGraphs | None = None
+    core_end_depth: int | None = field(init=False, default=None)
     prepared_batch: PreparedBatch | None = field(init=False, default=None)
     release_uva_inputs: Callable[[], None] | None = field(init=False, default=None)
     padded_tokens: int | None = field(init=False, default=None)

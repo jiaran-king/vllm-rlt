@@ -67,6 +67,140 @@ def dispatch(s, expected):
     return plan
 
 
+@pytest.mark.parametrize("async_scheduling", (False, True), ids=("sync", "async"))
+def test_uniform_decode_chains_all_core_depths(make_v1, async_scheduling):
+    s = make_v1(async_scheduling=async_scheduling)
+    states = [seed(s, name, CORE, decode=True, loops=3, max_tokens=2) for name in ("a", "b")]
+    work = [next(iter(state.spans.values())) for state in states]
+
+    chain = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert chain.op is CORE and chain.core_end_depth == 2
+    assert chain.num_scheduled_tokens == {"a": 1, "b": 1}
+    assert all(span.depth == 0 and span.last_core and not span.sample for span in chain.spans)
+    assert s._dispatch_step == 3
+    assert all(item.completed_depth == -1 for item in work)
+    if async_scheduling:
+        assert all(item.next_op is CODA and item.next_depth == 2 for item in work)
+        coda = dispatch(s, Op.CODA_SUBMIT)
+    else:
+        assert all(item.next_op is None for item in work)
+        assert not dispatch(s, None).spans
+
+    assert not complete(s, chain)
+    assert all(item.completed_depth == 2 and item.next_depth == 2 for item in work)
+    if not async_scheduling:
+        assert all(item.next_op is CODA for item in work)
+        coda = dispatch(s, Op.CODA_SUBMIT)
+    assert coda.op is CODA and all(span.depth == 2 for span in coda.spans)
+    assert not dispatch(s, None).spans
+    outputs = complete(s, coda)[0].outputs
+    assert {out.request_id: out.new_token_ids for out in outputs} == {"a": [42], "b": [42]}
+    assert not s._states and not s._in_flight
+
+
+def test_mixed_depth_limits_chain_only_after_the_shallow_core_finishes(make_v1):
+    s = make_v1()
+    seed(s, "shallow", CORE, decode=True, loops=1)
+    seed(s, "deep", CORE, decode=True, loops=3)
+    core = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert core.core_end_depth is None
+    assert [(span.request_id, span.depth, span.last_core) for span in core.spans] == [
+        ("shallow", 0, True),
+        ("deep", 0, False),
+    ]
+    complete(s, core)
+
+    chain = dispatch(s, Op.CORE_FOR_CODA_MERGE)
+    assert chain.core_end_depth == 2
+    assert [(span.request_id, span.depth) for span in chain.spans] == [("deep", 1)]
+    complete(s, chain)
+    coda = dispatch(s, Op.CODA_SUBMIT)
+    assert [(span.request_id, span.depth) for span in coda.spans] == [("shallow", 0), ("deep", 2)]
+
+
+@pytest.mark.parametrize(
+    ("settings", "decode"),
+    (
+        pytest.param({}, False, id="prefill"),
+        pytest.param({"speculate": True}, True, id="self-speculation"),
+        pytest.param(
+            {"async_scheduling": True, "speculate": True, "pipeline": True},
+            True,
+            id="decode-pipeline",
+        ),
+        pytest.param({"ouro": True}, True, id="ouro"),
+        pytest.param({"data_parallel_size": 2}, True, id="data-parallel"),
+        pytest.param({"additional_config": {"rlt_scheduler_policy": "legacy"}}, True, id="legacy"),
+    ),
+)
+def test_core_chaining_requires_ordinary_v1_inkling_decode(make_v1, settings, decode):
+    s = make_v1(**settings)
+    seed(s, "row", CORE, decode=decode, depth=1, loops=3)
+    plan = s.schedule()
+    assert plan.op is CORE and plan.core_end_depth is None
+    assert plan.spans[0].depth == 1 and not plan.spans[0].last_core
+    assert s._dispatch_step == 1
+
+
+@pytest.mark.parametrize(
+    ("age", "full_core", "selected_op", "end_depth"),
+    (
+        (1, True, Op.SAME_DEPTH_CORE_FULL, 2),
+        (2, True, Op.SAME_DEPTH_CORE_FULL, None),
+        (4, True, Op.AGING_SUBMIT, None),
+        (1, False, Op.CORE_BEST_EFFORT, None),
+    ),
+)
+def test_core_chain_respects_unselected_work_aging_and_policy(
+    make_v1, age, full_core, selected_op, end_depth
+):
+    s = make_v1(
+        tokens=1,
+        additional_config={"rlt_v1_aging_steps": 4, "rlt_v1_enable_full_core": full_core},
+    )
+    seed(s, "decode", CORE, decode=True, loops=3)
+    waiting = seed(s, "waiting", PRE, decode=True)
+    s._dispatch_step = 4
+    waiting.ready_dispatch = s._dispatch_step - age
+
+    plan = dispatch(s, selected_op)
+    assert plan.op is (PRE if selected_op is Op.AGING_SUBMIT else CORE)
+    assert plan.core_end_depth == end_depth
+    assert s._dispatch_step == (5 if end_depth is None else 7)
+
+
+@pytest.mark.parametrize(
+    "async_scheduling,coda_in_flight", ((False, False), (True, False), (True, True))
+)
+def test_abort_waits_for_chained_core_before_releasing_kv(
+    make_v1, async_scheduling, coda_in_flight
+):
+    from vllm.v1.request import RequestStatus
+
+    s = make_v1(async_scheduling=async_scheduling)
+    pool = s.kv.block_pool
+    initial_free = pool.get_num_free_blocks()
+    state = seed(s, "decode", CORE, decode=True, loops=3, max_tokens=2)
+    chain = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert chain.core_end_depth == 2 and state.in_flight == 1
+    coda = dispatch(s, Op.CODA_SUBMIT) if coda_in_flight else None
+
+    allocated_free = pool.get_num_free_blocks()
+    assert allocated_free < initial_free
+    assert s.finish_requests("decode", RequestStatus.FINISHED_ABORTED) == [state.request]
+    assert s.has_request("decode") and pool.get_num_free_blocks() == allocated_free
+    assert not dispatch(s, None).finished_req_ids
+    assert not complete(s, chain)
+    if coda is not None:
+        assert s.has_request("decode") and state.in_flight == 1
+        assert pool.get_num_free_blocks() == allocated_free
+        assert not complete(s, coda)
+
+    assert state.in_flight == 0 and not s._states and not s._in_flight
+    assert pool.get_num_free_blocks() == initial_free
+    assert dispatch(s, None).finished_req_ids == {"decode"}
+
+
 def test_integer_metrics_and_slot_limit():
     assert is_full(3, 3, 64, 3)
     assert not is_full(63, 2, 64, 3)
@@ -895,10 +1029,10 @@ def test_variable_depth_coda_merge_requires_matching_worker_class(make_v1, unifi
     seed(s, "coda", CODA, decode=True, depth=0, loops=1)
     seed(s, "ending", CORE, decode=True, depth=1, loops=loops)
     if unified:
-        for depth in range(1, loops):
-            plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
-            assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", depth)]
-            complete(s, plan)
+        plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
+        assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", 1)]
+        assert plan.core_end_depth == (2 if loops == 3 else None)
+        complete(s, plan)
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1, "ending": 1}
     else:
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
@@ -960,7 +1094,8 @@ def test_w6_c8_bimodal_dispatches_one_coda_per_token(make_v1):
             break
 
     assert not pending and not s.has_requests()
-    assert counts == {PRE: length, CORE: 3 * length, CODA: length}
+    # Prefill has three CORE dispatches. Decode shares CORE[0] and chains CORE[1..2].
+    assert counts == {PRE: length, CORE: 3 + 2 * (length - 1), CODA: length}
     assert all(req.num_output_tokens == length for req in requests)
 
 

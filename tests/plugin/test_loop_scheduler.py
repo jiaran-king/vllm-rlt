@@ -31,6 +31,7 @@ def scheduler_factory():
         split_prefill_coda=False,
         merge_decode_core=False,
         decode_graph_sizes=(),
+        data_parallel_size=1,
         max_num_seqs=4,
         max_num_batched_tokens=16,
         max_model_len=64,
@@ -58,6 +59,7 @@ def scheduler_factory():
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
+                data_parallel_size=data_parallel_size,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
                 use_ubatching=False,
@@ -746,14 +748,13 @@ def test_next_core_batch_can_use_newly_ready_rows(scheduler_factory, async_sched
 
     newcomer.next_op = LoopOp.CORE
     plan = scheduler.schedule()
-    assert plan.op is LoopOp.CORE
+    assert plan.op is LoopOp.CORE and plan.core_end_depth is None
     assert {(span.request_id, span.depth) for span in plan.spans} == {("c", 2), ("d", 0)}
     complete(scheduler, plan)
-    for depth in (1, 2):
-        plan = scheduler.schedule()
-        assert plan.op is LoopOp.CORE
-        assert [(span.request_id, span.depth) for span in plan.spans] == [("d", depth)]
-        complete(scheduler, plan)
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CORE and plan.core_end_depth == 2
+    assert [(span.request_id, span.depth) for span in plan.spans] == [("d", 1)]
+    complete(scheduler, plan)
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CODA
     assert set(plan.num_scheduled_tokens) == set("abcd")

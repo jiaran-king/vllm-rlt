@@ -458,6 +458,7 @@ class _InklingBatchState:
 
 class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     rlt_loop_ops = True
+    rlt_chained_core = True
     rlt_graph_warmup = True
     rlt_partition_core_variants = True
 
@@ -570,11 +571,13 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 )
                 return inputs[0]
 
-            depth = step.ordered[0].depth
-            final = step.ordered[0].last_core
-            proposal = step.merged_block_l1 or step.ordered[0].propose_draft
+            span = step.ordered[0]
+            start_depth = span.depth
+            end_depth = step.core_end_depth if step.core_end_depth is not None else start_depth
+            final = span.last_core
+            proposal = step.merged_block_l1 or span.propose_draft
             conv = (
-                conv_metadata(model.layers[core.start].conv_states[depth])
+                conv_metadata(model.layers[core.start].conv_states[start_depth])
                 if step.merged_core and not step.decode_slot_capacity
                 else None
             )
@@ -586,55 +589,56 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 )
             # Ordinary graph replay shares one handoff per depth. Keep the
             # continuing and terminal handoffs for multi-row verification.
-            span = step.ordered[0]
             verify_block = not span.prefill and span.token_count > 1
-            handoff_to_coda = (
-                (step.graphs is not None and not verify_block)
-                or final
-                or proposal
-                or step.merged_core
-            )
-            blocks, inputs = self._execute_layers(
-                step,
-                core,
-                depth,
-                state.stack,
-                state.num_blocks,
-                state.inputs,
-                state.bank,
-                core.stop if handoff_to_coda else core.start,
-                0 if handoff_to_coda else depth + 1,
-                positions,
-                scale_tau,
-                plan,
-            )
-            if step.graph_stack is not None:
-                state.stack = step.graph_stack
-                state.uses_graph_stack = True
-            if conv is not None:
-                self._store_fused_core_routes(step, state, blocks, inputs, routes, conv.seq_idx)
-                return state.stack[blocks]
-            if routes is not None:
-                self._store_merged_core(step, state, blocks, inputs, routes)
-                return state.stack[blocks]
-            prelude_dests = state.inputs if state.bank is not None else None
-            state.num_blocks = blocks
-            state.inputs = inputs
-            if final:
-                state.bank = None
-            else:
-                if proposal:
-                    if step.merged_block_l1:
-                        # The shared L1 computes Coda inputs. Only rows
-                        # sending a draft to Coda need to retain those inputs.
-                        for row, span in enumerate(step.ordered):
-                            if span.propose_draft:
-                                step.draft_state.setdefault(span.request_id, {})[
-                                    span.token_start
-                                ] = state.rows(row, row + 1)
-                    else:
-                        state.store_rows(step.ordered, step.draft_state)
-                self._continue_core(state, prelude_dests)
+            for depth in range(start_depth, end_depth + 1):
+                is_final = depth == end_depth and final
+                handoff_to_coda = (
+                    (step.graphs is not None and not verify_block)
+                    or is_final
+                    or proposal
+                    or step.merged_core
+                )
+                step.graph_stack = None
+                blocks, inputs = self._execute_layers(
+                    step,
+                    core,
+                    depth,
+                    state.stack,
+                    state.num_blocks,
+                    state.inputs,
+                    state.bank,
+                    core.stop if handoff_to_coda else core.start,
+                    0 if handoff_to_coda else depth + 1,
+                    positions,
+                    scale_tau,
+                    plan,
+                )
+                if step.graph_stack is not None:
+                    state.stack = step.graph_stack
+                    state.uses_graph_stack = True
+                if conv is not None:
+                    self._store_fused_core_routes(step, state, blocks, inputs, routes, conv.seq_idx)
+                    return state.stack[blocks]
+                if routes is not None:
+                    self._store_merged_core(step, state, blocks, inputs, routes)
+                    return state.stack[blocks]
+                prelude_dests = state.inputs if state.bank is not None else None
+                state.num_blocks = blocks
+                state.inputs = inputs
+                if is_final:
+                    state.bank = None
+                else:
+                    if proposal:
+                        if step.merged_block_l1:
+                            # Only rows sending a draft to Coda retain these inputs.
+                            for row, draft_span in enumerate(step.ordered):
+                                if draft_span.propose_draft:
+                                    step.draft_state.setdefault(draft_span.request_id, {})[
+                                        draft_span.token_start
+                                    ] = state.rows(row, row + 1)
+                        else:
+                            state.store_rows(step.ordered, step.draft_state)
+                    self._continue_core(state, prelude_dests)
 
         if prepared is None:
             self._store_state_rows(step, state, step.ordered)

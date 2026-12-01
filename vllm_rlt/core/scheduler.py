@@ -217,6 +217,7 @@ class LoopScheduler(SchedulerInterface):
             vllm_config.additional_config
         )
         self._v1_ops = policy_order(options) if options.scheduler_policy == "v1" else ()
+        self._data_parallel_size = getattr(vllm_config.parallel_config, "data_parallel_size", 1)
         self._dispatch_step = 0
         self._last_selected_op: ScheduleOp | None = None
         self.prefill_chunk_size = min(
@@ -255,7 +256,7 @@ class LoopScheduler(SchedulerInterface):
             not self.layout.has_coda
             or vllm_config.parallel_config.tensor_parallel_size != 1
             or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
-            or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
+            or self._data_parallel_size != 1
             or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
             or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
             or vllm_config.kv_transfer_config is not None
@@ -346,7 +347,7 @@ class LoopScheduler(SchedulerInterface):
         ready = self._ready_work(throttle_prefills, capacity)
         v1 = self._v1_ops
         if v1:
-            selected, selected_op = self._select_v1(ready, capacity, throttle_prefills)
+            selected, selected_op, ready = self._select_v1(ready, capacity, throttle_prefills)
         else:
             selected, selected_op = [], None
             failed = set()
@@ -357,8 +358,14 @@ class LoopScheduler(SchedulerInterface):
                     self._remember_skips(ready, selected, failed)
                     break
 
+        end_depth = (
+            self._core_chain_end_depth(selected, ready)
+            if v1 and selected_op is LoopOp.CORE
+            else None
+        )
         output = LoopSchedulerOutput.make_empty()
         output.op = selected_op
+        output.core_end_depth = end_depth
         output.finished_req_ids, self._finished = self._finished, set()
         output.discarded_states, self._discarded_states = self._discarded_states, {}
         cached = output.scheduled_cached_reqs
@@ -368,6 +375,8 @@ class LoopScheduler(SchedulerInterface):
         submissions = []
         spans = []
         for state, span in selected:
+            if end_depth is not None:
+                span = replace(span, last_core=True)
             request = state.request
             request_id = span.request_id
             work = state.spans[span.token_start]
@@ -409,7 +418,7 @@ class LoopScheduler(SchedulerInterface):
             submissions.append(_Submission(state, work, span, advanced))
         if submissions:
             self._in_flight[id(output)] = tuple(submissions)
-            self._dispatch_step += 1
+            self._dispatch_step += 1 if end_depth is None else end_depth - spans[0].depth + 1
         output.spans = tuple(spans)
         output.total_num_scheduled_tokens = sum(counts.values())
         output.iteration_details = IterationDetails(
@@ -420,16 +429,65 @@ class LoopScheduler(SchedulerInterface):
         )
         return output
 
+    def _core_chain_end_depth(self, selected, ready) -> int | None:
+        if (
+            not selected
+            or not self.layout.has_prelude
+            or not self.layout.has_coda
+            or self.layout.early_exit
+            or self.self_speculation
+            or self.decode_pipeline
+            or self._data_parallel_size != 1
+        ):
+            return None
+        state, first = selected[0]
+        start_depth = first.depth
+        depth_limit = state.spans[first.token_start].depth_limit
+        end_depth = depth_limit - 1
+        if end_depth <= start_depth:
+            return None
+        for state, span in selected:
+            if (
+                span.prefill
+                or span.token_count != 1
+                or span.check_exit
+                or span.propose_draft
+                or span.block_start is not None
+                or span.depth != start_depth
+                or state.spans[span.token_start].depth_limit != depth_limit
+            ):
+                return None
+        if len(selected) == len(ready):
+            return end_depth
+        if self._last_selected_op not in (
+            ScheduleOp.SAME_DEPTH_CORE_FULL,
+            ScheduleOp.CORE_FOR_CODA_MERGE,
+        ):
+            return None
+        # The skipped choice at the final depth must still precede the age cutoff.
+        cutoff = self._dispatch_step + end_depth - start_depth - self.options.v1_aging_steps
+        selected_spans = {(span.request_id, span.token_start) for _, span in selected}
+        if any(
+            item.since <= cutoff
+            and (
+                item.progress is None
+                or (item.request_id, item.progress.start) not in selected_spans
+            )
+            for item in ready
+        ):
+            return None
+        return end_depth
+
     def _select_v1(self, ready, capacity, throttle_prefills):
         self._last_selected_op = None
         if not ready:
-            return [], None
+            return [], None, ready
         if (
             len(ready) == 1
             and len(self._states) == 1
             and (single := self._select_single_v1(ready[0])) is not None
         ):
-            return single
+            return (*single, ready)
         failed = {}
         ops = self._v1_ops
         uniform_op = self._uniform_v1_op(ready)
@@ -438,11 +496,11 @@ class LoopScheduler(SchedulerInterface):
             stage = ready[0].op
             if stage is not LoopOp.PRELUDE:
                 self._last_selected_op = uniform_op
-                return self._make_v1_spans(ready), stage
+                return self._make_v1_spans(ready), stage, ready
             selected = self._reserve_decode_preludes(ready, failed)
             if selected:
                 self._last_selected_op = uniform_op
-                return selected, stage
+                return selected, stage, ready
             # Match the failed PRELUDE_SUBMIT retry, including reconsidering
             # waiting entries and reclaiming pages after all ordinary choices.
             ready = self._ready_work(throttle_prefills, capacity, failed)
@@ -464,21 +522,25 @@ class LoopScheduler(SchedulerInterface):
                     selected = self._reserve_v1_batch(builder, op, candidate, failed)
                     if selected:
                         self._last_selected_op = op
-                        return selected, candidate.work[0].op
+                        # A retry can expose another waiter. Keep both the new
+                        # ready set and the failed admissions for the aging check.
+                        if failed:
+                            ready = [*ready, *failed.values()]
+                        return selected, candidate.work[0].op, ready
                     if len(failed) != before:
                         break
                 if len(failed) == before:
                     break
                 # A failed admission leaves an active-request slot available
                 # for the next waiter, even if the first view had only one slot.
-                available = self._ready_work(throttle_prefills, capacity, failed)
-                builder = BatchBuilder(self, ReadyQueueView(self, available), capacity)
+                ready = self._ready_work(throttle_prefills, capacity, failed)
+                builder = BatchBuilder(self, ReadyQueueView(self, ready), capacity)
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
                 if op not in (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT):
                     break
 
-        return self._reclaim_v1_entries(failed.values())
+        return (*self._reclaim_v1_entries(failed.values()), ready)
 
     def _select_single_v1(self, item):
         if (
@@ -1596,6 +1658,9 @@ class LoopScheduler(SchedulerInterface):
                 work.draft_coda = True
                 work.next_op = LoopOp.CODA
             elif span.last_core or exited:
+                if span.last_core:
+                    # A chain starts at span.depth and reaches the depth limit.
+                    work.next_depth = work.depth_limit - 1
                 work.next_op = LoopOp.CODA if self.layout.has_coda else None
             else:
                 if work.block is not None and span.depth == 0:
@@ -1650,7 +1715,8 @@ class LoopScheduler(SchedulerInterface):
 
             assert op is not None
             if op is LoopOp.CORE:
-                work.completed_depth = span.depth
+                end_depth = scheduler_output.core_end_depth
+                work.completed_depth = span.depth if end_depth is None else end_depth
             exited = bool(exit_depths) and exit_depths[index] is not None
             if span.draft_coda and span.block_start is None:
                 work.draft_token = draft_tokens.get(span.request_id)
