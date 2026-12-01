@@ -3,7 +3,7 @@
 from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import fields, replace
-from functools import partial
+from functools import cache, partial
 
 import torch
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
@@ -90,12 +90,16 @@ def _persistent_metadata_storage(runner):
     return {tensor.untyped_storage().data_ptr() for tensor in owners}
 
 
+@cache
+def _metadata_field_names(metadata_type):
+    return tuple(field.name for field in fields(metadata_type))
+
+
 def _metadata_fields(metadata):
-    return {
-        field.name: tensor
-        for field in fields(metadata)
-        if isinstance(tensor := getattr(metadata, field.name), torch.Tensor) and tensor.is_cuda
-    }
+    for name in _metadata_field_names(type(metadata)):
+        tensor = getattr(metadata, name)
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+            yield name, tensor
 
 
 def _metadata_layout(metadata):
@@ -104,10 +108,7 @@ def _metadata_layout(metadata):
         if id(value) not in layout:
             layout[id(value)] = (
                 type(value),
-                tuple(
-                    (name, _tensor_layout(tensor))
-                    for name, tensor in _metadata_fields(value).items()
-                ),
+                tuple((name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)),
             )
     return tuple(layout.values())
 
@@ -124,7 +125,7 @@ class _FullGraphMetadata:
             if id(value) not in by_source:
                 buffers = {}
                 borrowed = {}
-                for name, tensor in _metadata_fields(value).items():
+                for name, tensor in _metadata_fields(value):
                     if tensor.untyped_storage().data_ptr() in persistent_storage:
                         borrowed[name] = tensor
                     else:
