@@ -161,7 +161,7 @@ class LoopInklingModelState(DefaultModelState):
             return prepared.metadata
         if prepared is not None:
             prepared.metadata = None
-            prepared.metadata_layout = None
+            prepared.graph_cache = None
 
         if getattr(self, "_bound_attn_groups", None) is not attn_groups:
             for groups in attn_groups:

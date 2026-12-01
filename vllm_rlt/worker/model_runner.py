@@ -573,6 +573,7 @@ class LoopModelRunner(GPUModelRunner):
     def _clear_prepared_batch(self):
         if self._prepared_batch is not None:
             self._prepared_batch.unpack_state()
+            self._prepared_batch.graph_cache = None
             self._prepared_batch = None
 
     def _record_uva_completion(self):

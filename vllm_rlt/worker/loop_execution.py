@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs, _PreparedGraphCache
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan
 
@@ -31,7 +31,7 @@ class PreparedBatch:
     inputs: InputBatch
     attention: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None = None
     metadata: dict[str, object] | None = None
-    metadata_layout: tuple | None = None
+    graph_cache: _PreparedGraphCache | None = None
     packed_state: PackedLoopState | None = None
     decode_slots_prepared: bool = False
     keep_model_state: bool = True
