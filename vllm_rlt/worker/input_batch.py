@@ -135,6 +135,7 @@ class OrdinaryInputBuilder:
         self.logit_counts = torch.arange(size + 1, device=device, dtype=torch.int32)
         self.local_pos = torch.zeros(size, device=device, dtype=torch.int32)
         self.cpu_counts = np.arange(size + 1, dtype=np.int32)
+        self._decode_pack = None
 
     def prepare(
         self,
@@ -155,23 +156,45 @@ class OrdinaryInputBuilder:
         buf = self.buffers
         req = self.requests
 
-        cpu_offsets = np.empty(buf.max_num_reqs + 1, dtype=np.int32)
-        cpu_offsets[0] = 0
-        np.cumsum(counts, out=cpu_offsets[1 : num_reqs + 1])
-        cpu_offsets[num_reqs + 1 :] = num_tokens
-        pack = np.empty(
-            (2 + int(positions is not None) + int(draft_inputs is not None), buf.max_num_reqs + 1),
-            dtype=np.int64,
-        )
-        pack[0, :num_reqs] = mapping
-        pack[0, num_reqs:] = 0
-        pack[1] = cpu_offsets
-        if positions is not None:
-            pack[2, :num_reqs] = positions
-        if draft_inputs is not None:
-            draft_tokens, draft_columns = draft_inputs
-            pack[-1, :num_reqs] = draft_columns
-        staged = async_tensor_h2d(pack, device=buf.device)
+        decode_key = None
+        if (
+            positions is None
+            and draft_inputs is None
+            and not state.has_prefill
+            and num_tokens == num_reqs
+        ):
+            # Scheduled rows are positive. Unit query lengths fix the offsets,
+            # and the kernel reads current computed positions by slot.
+            decode_key = (num_reqs, mapping.dtype, mapping.tobytes())
+        cached = self._decode_pack
+        if decode_key is not None and cached is not None and decode_key == cached[0]:
+            _, cpu_offsets, staged = cached
+        else:
+            # Cache only adjacent eligible builds. Replace the allocation on a
+            # miss so any older InputBatch can keep using its original views.
+            self._decode_pack = None
+            cpu_offsets = np.empty(buf.max_num_reqs + 1, dtype=np.int32)
+            cpu_offsets[0] = 0
+            np.cumsum(counts, out=cpu_offsets[1 : num_reqs + 1])
+            cpu_offsets[num_reqs + 1 :] = num_tokens
+            pack = np.empty(
+                (
+                    2 + int(positions is not None) + int(draft_inputs is not None),
+                    buf.max_num_reqs + 1,
+                ),
+                dtype=np.int64,
+            )
+            pack[0, :num_reqs] = mapping
+            pack[0, num_reqs:] = 0
+            pack[1] = cpu_offsets
+            if positions is not None:
+                pack[2, :num_reqs] = positions
+            if draft_inputs is not None:
+                draft_tokens, draft_columns = draft_inputs
+                pack[-1, :num_reqs] = draft_columns
+            staged = async_tensor_h2d(pack, device=buf.device)
+            if decode_key is not None:
+                self._decode_pack = (decode_key, cpu_offsets, staged)
         indices, offsets = staged[0], staged[1]
         token_tile = 256
         max_length = max(int(counts.max()), padded - num_tokens)
