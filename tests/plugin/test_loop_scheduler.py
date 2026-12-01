@@ -10,7 +10,7 @@ from vllm_rlt.core.loop import LoopOp
 def scheduler_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
     from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
@@ -34,6 +34,7 @@ def scheduler_factory():
         max_num_seqs=4,
         max_num_batched_tokens=16,
         additional_config=None,
+        sliding_window=None,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
@@ -80,9 +81,19 @@ def scheduler_factory():
             },
         )
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
-        group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
+        if sliding_window is not None:
+            groups.append(
+                KVCacheGroup.from_layers(
+                    {
+                        "window": SlidingWindowManager.layer_config(
+                            spec, sliding_window=sliding_window
+                        )
+                    }
+                )
+            )
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
-        return scheduler_cls(config, KVCacheConfig(64, [], [group]), None, 4, 4)
+        return scheduler_cls(config, KVCacheConfig(64, [], groups), None, 4, 4)
 
     return make
 
@@ -273,8 +284,8 @@ def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
 @pytest.mark.parametrize(
     ("chunk", "budget", "expected"),
     [
-        (1, 2, {(2, 3): (False, False), (4, 5): (True, False)}),
-        (2, 3, {(6, 8): (False, True)}),
+        (1, 2, {(2, 3): (), (4, 5): (True,)}),
+        (2, 3, {(6, 8): (True,)}),
     ],
 )
 def test_cached_prelude_publishes_only_real_block_deltas(
@@ -313,6 +324,67 @@ def test_cached_prelude_publishes_only_real_block_deltas(
         if seen.keys() == expected.keys():
             break
     assert seen == expected
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("sliding_window", [None, 6], ids=["full", "hybrid"])
+def test_slot_reuse_matches_upstream_with_prefix_hits_and_window_eviction(
+    scheduler_factory, monkeypatch, prefix, sliding_window
+):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256) if prefix else None
+    reference = scheduler_factory(prefix=prefix, sliding_window=sliding_window)
+    candidate = scheduler_factory(prefix=prefix, sliding_window=sliding_window)
+    monkeypatch.setattr(reference.kv, "can_reuse_slots", lambda *_: False)
+    allocate = candidate.kv.allocate_slots
+    allocations = []
+
+    def record_allocation(req, count, **kwargs):
+        blocks = allocate(req, count, **kwargs)
+        allocations.append((req.num_computed_tokens, kwargs["num_new_computed_tokens"], blocks))
+        return blocks
+
+    monkeypatch.setattr(candidate.kv, "allocate_slots", record_allocation)
+
+    def kv_state(kv):
+        pool = kv.block_pool
+        return (
+            kv.get_block_ids("a"),
+            tuple((b.ref_cnt, b.block_hash, b.block_hash_num_tokens) for b in pool.blocks),
+            [b.block_id for b in pool.free_block_queue.get_all_free_blocks()],
+            [manager.num_cached_block.copy() for manager in kv.coordinator.single_type_managers],
+        )
+
+    for repeat in (False, True):
+        for scheduler in (reference, candidate):
+            scheduler.add_request(
+                request("a", prompt=list(range(5)), block_hasher=hasher, max_tokens=9)
+            )
+        allocations.clear()
+        while reference.has_request("a"):
+            baseline = reference.schedule()
+            plan = candidate.schedule()
+            assert plan == baseline
+            assert candidate.last_selected_op == reference.last_selected_op
+            assert kv_state(candidate.kv) == kv_state(reference.kv)
+            expected = complete(reference, baseline)
+            actual = complete(candidate, plan)
+            assert [o.outputs for o in actual.values()] == [o.outputs for o in expected.values()]
+            assert kv_state(candidate.kv) == kv_state(reference.kv)
+        assert not candidate.has_request("a")
+        expected_hits = 4 if prefix and repeat else 0
+        expected_allocations = [(0, expected_hits, True), (8, 0, True)]
+        if sliding_window is not None:
+            # The first window eviction falls inside an already allocated page.
+            expected_allocations.append((9, 0, False))
+        expected_allocations.append((12, 0, True))
+        assert [
+            (start, hit, blocks is not candidate.kv.empty_kv_cache_blocks)
+            for start, hit, blocks in allocations
+        ] == expected_allocations
 
 
 @pytest.mark.parametrize("policy", ("legacy", "v1"))

@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import CachedRequestData, IterationDetails, NewRequestData
 from vllm.v1.core.sched.utils import check_stop
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.request import RequestStatus
@@ -31,6 +32,44 @@ from vllm_rlt.core.queue import ReadyWork as _ReadyWork
 from vllm_rlt.core.request import LoopRequest
 
 logger = init_logger("vllm.rlt.loop_scheduler")
+
+
+class _LoopKVCacheManager(KVCacheManager):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        managers = self.coordinator.single_type_managers
+        # Only these exact managers use append-only allocation and at most
+        # leading sliding-window evictions. Other managers own their policy.
+        self._reusable_groups = (
+            tuple(
+                (m, m.num_retained_tokens if type(m) is SlidingWindowManager else None)
+                for m in managers
+            )
+            if all(type(m) in (FullAttentionManager, SlidingWindowManager) for m in managers)
+            else ()
+        )
+
+    def can_reuse_slots(self, request: LoopRequest, num_new_tokens: int) -> bool:
+        """Check for a no-op allocation with delayed caching and no prefix hits."""
+        if not self._reusable_groups or request.status != RequestStatus.RUNNING:
+            return False
+        request_id = request.request_id
+        computed = min(request.num_computed_tokens, self.max_model_len)
+        end = min(computed + num_new_tokens, self.max_model_len)
+        processed = max(0, computed - request.num_in_flight_tokens)
+        null = self.block_pool.null_block
+        for manager, retained in self._reusable_groups:
+            table = manager.req_to_blocks.get(request_id)
+            size = manager.block_size
+            if not table or end > len(table) * size or request_id in manager._partial_hit_reqs:
+                return False
+            if retained is not None:
+                skipped = (processed - retained) // size
+                # Upstream scans backward from the last skipped block and
+                # stops at the first null. Preserve each newly due eviction.
+                if skipped > 0 and table[min(skipped, len(table)) - 1] is not null:
+                    return False
+        return True
 
 
 @dataclass(slots=True)
@@ -229,7 +268,7 @@ class LoopScheduler(SchedulerInterface):
         if options.silu_and_mul and not self.layout.early_exit:
             raise ValueError("rlt_silu_and_mul requires an Ouro model")
         self.log_stats = log_stats
-        self.kv = KVCacheManager(
+        self.kv = _LoopKVCacheManager(
             kv_cache_config,
             self.max_model_len,
             block_size,
@@ -1281,13 +1320,14 @@ class LoopScheduler(SchedulerInterface):
 
     def _reserve_span(self, state, budget, selected, *, allow_preemption=True):
         request = state.request
+        kv = self.kv
         start = request.num_computed_tokens
-        hit_blocks, hit_count = self.kv.empty_kv_cache_blocks, 0
+        hit_blocks, hit_count = kv.empty_kv_cache_blocks, 0
         if state.spans:
             last = next(reversed(state.spans.values()))
             start = last.start + last.count
         elif not state.known_to_worker and start == 0:
-            hit_blocks, hit_count, _ = self.kv.get_computed_blocks(request)
+            hit_blocks, hit_count, _ = kv.get_computed_blocks(request)
         start += hit_count
         pending = self._pending_coda(state)
         work = self._entry_progress(state, budget, start, pending)
@@ -1296,18 +1336,26 @@ class LoopScheduler(SchedulerInterface):
         block, count = work.block, work.count
         reserve = start + (block.width if block is not None else count)
         reserve -= request.num_computed_tokens + hit_count
-        blocks = self.kv.allocate_slots(
-            request,
-            reserve,
-            num_new_computed_tokens=hit_count,
-            new_computed_blocks=hit_blocks,
-            delay_cache_blocks=True,
-        )
+        if (
+            not hit_count
+            and hit_blocks is kv.empty_kv_cache_blocks
+            and isinstance(kv, _LoopKVCacheManager)
+            and kv.can_reuse_slots(request, reserve)
+        ):
+            blocks = kv.empty_kv_cache_blocks
+        else:
+            blocks = kv.allocate_slots(
+                request,
+                reserve,
+                num_new_computed_tokens=hit_count,
+                new_computed_blocks=hit_blocks,
+                delay_cache_blocks=True,
+            )
         if blocks is None and block is not None:
             # Speculative positions are optional. Keep decode moving under KV pressure.
             reserve -= block.width - count
             work.block = None
-            blocks = self.kv.allocate_slots(
+            blocks = kv.allocate_slots(
                 request,
                 reserve,
                 num_new_computed_tokens=hit_count,
@@ -1321,7 +1369,7 @@ class LoopScheduler(SchedulerInterface):
             and request.status == RequestStatus.RUNNING
             and self._preempt_for(state, selected)
         ):
-            blocks = self.kv.allocate_slots(
+            blocks = kv.allocate_slots(
                 request,
                 reserve,
                 num_new_computed_tokens=hit_count,
@@ -1333,7 +1381,9 @@ class LoopScheduler(SchedulerInterface):
 
         request.num_computed_tokens += hit_count
         request.status = RequestStatus.RUNNING
-        new_blocks = blocks.get_block_ids(allow_none=True)
+        new_blocks = (
+            None if blocks is kv.empty_kv_cache_blocks else blocks.get_block_ids(allow_none=True)
+        )
         if new_blocks is not None:
             if state.newly_allocated is not None:
                 new_blocks = tuple(

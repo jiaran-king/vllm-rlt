@@ -632,11 +632,12 @@ def test_c15_draft_coda_saving_and_sampler_isolation(make_v1, spec_tokens):
     assert {i.request_id for i in step.spans} == {"target"}
 
 
-def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, monkeypatch):
-    s = make_v1(tokens=16, long_prefill_token_threshold=4)
+@pytest.mark.parametrize("chunk", [2, 4], ids=["reuse-page", "grow-table"])
+def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, monkeypatch, chunk):
+    s = make_v1(tokens=16, long_prefill_token_threshold=chunk)
     # The second chunk cannot enter CORE[0] before the first chunk completes CORE[0].
-    state = seed(s, "live", CORE, 4, prompt=[1] * 8)
-    blocked = seed(s, "witness", PRE, 4)
+    state = seed(s, "live", CORE, chunk, prompt=[1] * (2 * chunk))
+    blocked = seed(s, "witness", PRE, chunk)
     original = next(iter(state.spans.values()))
     initial_blocks = s.kv.get_block_ids("live")
     initial_free = s.kv.block_pool.get_num_free_blocks()
@@ -651,8 +652,8 @@ def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, m
 
     monkeypatch.setattr(s.kv, "allocate_slots", fail_witness)
     plan = dispatch(s, Op.CORE_BEST_EFFORT)
-    assert attempts == ["live", "witness"]
-    assert plan.num_scheduled_tokens == {"live": 4}
+    assert attempts == (["witness"] if chunk == 2 else ["live", "witness"])
+    assert plan.num_scheduled_tokens == {"live": chunk}
     assert list(state.spans.values()) == [original] and state.next_chunk_id == 1
     assert s.kv.get_block_ids("live") == initial_blocks
     assert not blocked.spans and blocked.next_chunk_id == 0
@@ -1019,25 +1020,31 @@ def test_compatible_exits_are_found_beyond_the_first_coda_class(make_v1):
     assert step.num_scheduled_tokens == {"exit": 1}
 
 
-def test_c16_real_exhaustion_allows_running_decode_to_preempt(make_v1):
+@pytest.mark.parametrize("rows", [3, 4], ids=["reuse-page", "preempt-for-page"])
+def test_c16_real_exhaustion_allows_running_decode_to_preempt(make_v1, rows):
     from vllm.v1.request import RequestStatus
 
     s = make_v1(tokens=8, slots=2)
     pool = s.kv.block_pool
     initial_free = pool.get_num_free_blocks()
     for name in ("a", "b"):
-        seed(s, name, CODA, 4, depth=2, max_tokens=4)
+        seed(s, name, CODA, rows, depth=2, max_tokens=4)
     complete(s, dispatch(s, Op.CODA_SUBMIT))
-    # Both requests are at a page boundary. Pin the rest of the real page
-    # pool, so neither can issue another token until a request releases KV.
+    # With the rest of the real pool pinned, only a decode crossing the page
+    # boundary needs a victim.
     held = pool.get_new_blocks(pool.get_num_free_blocks())
     try:
         step = dispatch(s, Op.PRELUDE_SUBMIT)
-        assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
         victim = s._states["b"]
-        assert victim.request.status == RequestStatus.PREEMPTED
-        assert victim.request.num_preemptions == 1 and not victim.spans
-        assert not any(s.kv.get_block_ids("b"))
+        if rows == 4:
+            assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
+            assert victim.request.status == RequestStatus.PREEMPTED
+            assert victim.request.num_preemptions == 1 and not victim.spans
+            assert not any(s.kv.get_block_ids("b"))
+        else:
+            assert step.num_scheduled_tokens == {"a": 1, "b": 1} and not step.finished_req_ids
+            assert victim.request.status == RequestStatus.RUNNING
+            assert victim.request.num_preemptions == 0
         complete(s, step)
         s.finish_requests(None, aborted())
     finally:
