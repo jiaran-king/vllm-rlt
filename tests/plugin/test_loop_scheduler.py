@@ -270,6 +270,51 @@ def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
     assert plan.num_scheduled_tokens == {"a": 4 * chunks_per_request, "b": 4 * chunks_per_request}
 
 
+@pytest.mark.parametrize(
+    ("chunk", "budget", "expected"),
+    [
+        (1, 2, {(2, 3): (False, False), (4, 5): (True, False)}),
+        (2, 3, {(6, 8): (False, True)}),
+    ],
+)
+def test_cached_prelude_publishes_only_real_block_deltas(
+    scheduler_factory, monkeypatch, chunk, budget, expected
+):
+    scheduler = scheduler_factory(
+        long_prefill_token_threshold=chunk, max_num_seqs=2, max_num_batched_tokens=budget
+    )
+    scheduler.add_request(request("a", prompt=list(range(24))))
+    allocate = scheduler.kv.allocate_slots
+    allocations = []
+
+    def record_allocation(*args, **kwargs):
+        blocks = allocate(*args, **kwargs)
+        assert blocks is not None
+        allocations.append(any(blocks.blocks))
+        return blocks
+
+    monkeypatch.setattr(scheduler.kv, "allocate_slots", record_allocation)
+    seen = {}
+    for _ in range(20):
+        allocations.clear()
+        before = scheduler.kv.get_block_ids("a")
+        plan = scheduler.schedule()
+        after = scheduler.kv.get_block_ids("a")
+        if plan.scheduled_new_reqs:
+            (new,) = plan.scheduled_new_reqs
+            assert new.block_ids == after
+        if plan.op is LoopOp.PRELUDE and plan.scheduled_cached_reqs.req_ids:
+            starts = tuple(span.token_start for span in plan.spans)
+            if starts in expected:
+                seen[starts] = tuple(allocations)
+                delta = tuple(new[len(old) :] for old, new in zip(before, after, strict=True))
+                assert plan.scheduled_cached_reqs.new_block_ids == [delta if any(delta) else None]
+        complete(scheduler, plan)
+        if seen.keys() == expected.keys():
+            break
+    assert seen == expected
+
+
 @pytest.mark.parametrize("policy", ("legacy", "v1"))
 def test_prelude_uses_other_candidates_after_a_kv_allocation_fails(
     scheduler_factory,

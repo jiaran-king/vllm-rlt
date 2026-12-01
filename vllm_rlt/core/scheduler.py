@@ -1333,12 +1333,13 @@ class LoopScheduler(SchedulerInterface):
 
         request.num_computed_tokens += hit_count
         request.status = RequestStatus.RUNNING
-        new_blocks = blocks.get_block_ids()
-        if state.newly_allocated is not None:
-            new_blocks = tuple(
-                old + new for old, new in zip(state.newly_allocated, new_blocks, strict=True)
-            )
-        state.newly_allocated = new_blocks
+        new_blocks = blocks.get_block_ids(allow_none=True)
+        if new_blocks is not None:
+            if state.newly_allocated is not None:
+                new_blocks = tuple(
+                    old + new for old, new in zip(state.newly_allocated, new_blocks, strict=True)
+                )
+            state.newly_allocated = new_blocks
         state.spans[start] = work
         state.ready_dispatch = None
         state.next_chunk_id += 1
