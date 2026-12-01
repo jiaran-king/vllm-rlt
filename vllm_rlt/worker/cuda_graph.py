@@ -826,14 +826,19 @@ class LoopCudaGraphs:
             return function(*inputs)
 
         padding = context.is_padding
-        cache = entry = None
+        cache = entry = variant_key = None
         is_new = False
-        if prepared is not None and prepared.metadata is metadata and not self.warming_up:
-            cache = prepared.graph_cache
+        owner = prepared if prepared is not None and prepared.metadata is metadata else None
+        if owner is None and step.fused_token:
+            owner = step
+        if owner is not None and not self.warming_up:
+            cache = owner.graph_cache
             if cache is None or cache.source is not metadata:
-                cache = prepared.graph_cache = _PreparedGraphCache(metadata)
-            variant_key = mode, variant, tokens
-            entry = cache.match(variant_key, inputs, padding)
+                cache = owner.graph_cache = _PreparedGraphCache(metadata)
+            # Each fused stage visits its graph once. Only the layout is reused.
+            if not step.fused_token:
+                variant_key = mode, variant, tokens
+                entry = cache.match(variant_key, inputs, padding)
         if entry is not None:
             staged_metadata = entry.metadata_buffers.staged
         else:
@@ -847,7 +852,7 @@ class LoopCudaGraphs:
             if not entry.matches_borrowed_inputs(inputs, padding):
                 return function(*inputs)
             staged_metadata = entry.stage_metadata(metadata)
-            if staged_metadata is not None and cache is not None:
+            if staged_metadata is not None and variant_key is not None:
                 cache.remember(variant_key, entry, inputs, padding)
         if staged_metadata is None:
             return function(*inputs)
@@ -885,9 +890,9 @@ class LoopCudaGraphs:
             context.cudagraph_runtime_mode = mode
             output = entry.forward(*entry.inputs)
             if stack_output_blocks:
-                if prepared is not None and prepared.keep_model_state:
-                    # A batch change unpacks live state before another replay
-                    # can overwrite this shared stack on the same stream.
+                if step.fused_token or (prepared is not None and prepared.keep_model_state):
+                    # A fused token consumes the shared stack within this forward.
+                    # Other live frames are unpacked before changing batches.
                     step.graph_stack = entry.inputs[0]
                 elif inputs[0] is not entry.inputs[0]:
                     inputs[0][:stack_output_blocks].copy_(entry.inputs[0][:stack_output_blocks])

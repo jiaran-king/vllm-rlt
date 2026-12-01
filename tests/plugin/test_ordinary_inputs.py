@@ -141,7 +141,8 @@ def ordinary_runner(monkeypatch, ordinary_inputs):
 def test_ordinary_decode_prepared_batch_tracks_kv_and_membership(
     scheduler_factory, ordinary_runner
 ):
-    scheduler = scheduler_factory()
+    # This exercises input reuse across separate PRELUDE, CORE and CODA forwards.
+    scheduler = scheduler_factory(additional_config={"rlt_scheduler_policy": "legacy"})
     scheduler.add_request(request("a", prompt=[1, 2], max_tokens=8))
 
     def run_until(op):
@@ -198,6 +199,61 @@ def test_ordinary_decode_prepared_batch_tracks_kv_and_membership(
     assert finished.scheduled_cached_reqs.new_block_ids == [None]
     assert incoming is None and survivor.inputs.req_ids == ["a"]
     assert survivor.metadata == grown.metadata
+
+
+def test_fused_lookahead_prepares_full_decode_slots_once(
+    scheduler_factory, ordinary_runner, monkeypatch
+):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    s = scheduler_factory(async_scheduling=True)
+    runner = ordinary_runner
+    runner.model.rlt_chained_core = True
+    for name in ("a", "b"):
+        s.add_request(request(name, max_tokens=3))
+    for _ in range(5):
+        plan = s.schedule()
+        runner.execute_model(plan)
+        complete(s, plan)
+
+    runner.parallel_config.tensor_parallel_size = 1
+    runner._loop_graphs = object.__new__(LoopCudaGraphs)
+    runner._loop_graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    runner._loop_graphs.full_decode_sizes = (4,)
+    tables = runner._ordinary_inputs.block_tables = runner.block_tables
+    tables.cp_size = tables.num_kv_cache_groups = 1
+    tables.block_table_ptrs = tables.block_table_strides = torch.zeros(1, dtype=torch.int64)
+    tables.block_sizes_tensor = torch.tensor([4])
+    tables.slot_mapping_enabled = torch.tensor([True])
+    tables.slot_mappings = torch.empty((1, 8), dtype=torch.int64)
+    tables.gather_block_tables = MagicMock(return_value=(torch.zeros((4, 2)),))
+    build = runner._ordinary_inputs.prepare
+    starts = []
+
+    def prepare(output, state, descriptor, **kwargs):
+        step = loop_execution.get()
+        assert step.fused_token and step.op is LoopOp.CODA and step.uniform_decode
+        assert (
+            descriptor.cg_mode is CUDAGraphMode.FULL
+            and step.padded_tokens == descriptor.num_tokens == 4
+        )
+        assert kwargs["prepare_decode_slots"]
+        starts.append(output.scheduled_cached_reqs.num_computed_tokens)
+        return build(output, state, descriptor, **kwargs)
+
+    monkeypatch.setattr(runner._ordinary_inputs, "prepare", prepare)
+    first, lookahead = s.schedule(), s.schedule()
+    for plan in (first, lookahead):
+        _, prepared = runner.execute_model(plan)
+        assert prepared.inputs.num_tokens == 2 and prepared.inputs.num_tokens_after_padding == 4
+        assert prepared.decode_slots_prepared and prepared.metadata is not None
+        assert prepared.attention[1].data_ptr() == tables.slot_mappings.data_ptr()
+    assert starts == [[3, 3], [4, 4]] and tables.gather_block_tables.call_count == 2
+    complete(s, first)
+    complete(s, lookahead)
 
 
 def test_ordinary_decode_pack_survives_replacement_with_an_in_flight_reader(

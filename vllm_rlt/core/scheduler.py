@@ -358,12 +358,15 @@ class LoopScheduler(SchedulerInterface):
                     self._remember_skips(ready, selected, failed)
                     break
 
-        end_depth = (
-            self._core_chain_end_depth(selected, ready)
-            if v1 and selected_op is LoopOp.CORE
-            else None
-        )
+        end_depth = None
         output = LoopSchedulerOutput.make_empty()
+        if v1 and selected_op is LoopOp.PRELUDE:
+            end_depth = self._fused_token_end_depth(selected, ready)
+            if end_depth is not None:
+                selected_op = LoopOp.CODA
+                output.fused_token = True
+        elif v1 and selected_op is LoopOp.CORE:
+            end_depth = self._core_chain_end_depth(selected, ready)
         output.op = selected_op
         output.core_end_depth = end_depth
         output.finished_req_ids, self._finished = self._finished, set()
@@ -375,7 +378,9 @@ class LoopScheduler(SchedulerInterface):
         submissions = []
         spans = []
         for state, span in selected:
-            if end_depth is not None:
+            if output.fused_token:
+                span = replace(span, depth=0, last_core=True, sample=True)
+            elif end_depth is not None:
                 span = replace(span, last_core=True)
             request = state.request
             request_id = span.request_id
@@ -418,7 +423,8 @@ class LoopScheduler(SchedulerInterface):
             submissions.append(_Submission(state, work, span, advanced))
         if submissions:
             self._in_flight[id(output)] = tuple(submissions)
-            self._dispatch_step += 1 if end_depth is None else end_depth - spans[0].depth + 1
+            stages = 1 if end_depth is None else end_depth - spans[0].depth + 1
+            self._dispatch_step += stages + (2 if output.fused_token else 0)
         output.spans = tuple(spans)
         output.total_num_scheduled_tokens = sum(counts.values())
         output.iteration_details = IterationDetails(
@@ -429,7 +435,7 @@ class LoopScheduler(SchedulerInterface):
         )
         return output
 
-    def _core_chain_end_depth(self, selected, ready) -> int | None:
+    def _uniform_decode_end_depth(self, selected, *, whole_token=False) -> int | None:
         if (
             not selected
             or not self.layout.has_prelude
@@ -444,9 +450,10 @@ class LoopScheduler(SchedulerInterface):
         start_depth = first.depth
         depth_limit = state.spans[first.token_start].depth_limit
         end_depth = depth_limit - 1
-        if end_depth <= start_depth:
+        if end_depth < start_depth or (not whole_token and end_depth == start_depth):
             return None
         for state, span in selected:
+            work = state.spans[span.token_start]
             if (
                 span.prefill
                 or span.token_count != 1
@@ -454,9 +461,35 @@ class LoopScheduler(SchedulerInterface):
                 or span.propose_draft
                 or span.block_start is not None
                 or span.depth != start_depth
-                or state.spans[span.token_start].depth_limit != depth_limit
+                or work.depth_limit != depth_limit
             ):
                 return None
+            if whole_token and (
+                not work.produces_token
+                or span.input_token is not None
+                or (state.in_flight and (state.in_flight != 1 or work.awaiting_coda_at is None))
+            ):
+                return None
+        return end_depth
+
+    def _fused_token_end_depth(self, selected, ready) -> int | None:
+        if len(selected) != len(ready):
+            return None
+        end_depth = self._uniform_decode_end_depth(selected, whole_token=True)
+        if end_depth is not None and len(selected) < len(self._states):
+            # The selected requests may only overlap their preceding CODA.
+            # Another pending receipt could expose work between these stages.
+            owners = {span.request_id for _, span in selected}
+            if any(
+                state.in_flight and req_id not in owners for req_id, state in self._states.items()
+            ):
+                return None
+        return end_depth
+
+    def _core_chain_end_depth(self, selected, ready) -> int | None:
+        end_depth = self._uniform_decode_end_depth(selected)
+        if end_depth is None:
+            return None
         if len(selected) == len(ready):
             return end_depth
         if self._last_selected_op not in (
@@ -465,6 +498,7 @@ class LoopScheduler(SchedulerInterface):
         ):
             return None
         # The skipped choice at the final depth must still precede the age cutoff.
+        start_depth = selected[0][1].depth
         cutoff = self._dispatch_step + end_depth - start_depth - self.options.v1_aging_steps
         selected_spans = {(span.request_id, span.token_start) for _, span in selected}
         if any(
@@ -540,7 +574,9 @@ class LoopScheduler(SchedulerInterface):
                 if op not in (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT):
                     break
 
-        return (*self._reclaim_v1_entries(failed.values()), ready)
+        # Reclaim can submit a single failed entry. Its peers still count when
+        # deciding whether that PRELUDE owns the whole ready cohort.
+        return (*self._reclaim_v1_entries(failed.values()), [*ready, *failed.values()])
 
     def _select_single_v1(self, item):
         if (
@@ -1710,11 +1746,14 @@ class LoopScheduler(SchedulerInterface):
                 continue
             state.in_flight -= 1
             if request.is_finished():
+                # V1 may already have sampled the successor of a stopped token.
+                if self._v1_ops and span.sample:
+                    self._resolve_output_placeholder(request)
                 self._release_finished(state)
                 continue
 
             assert op is not None
-            if op is LoopOp.CORE:
+            if op is LoopOp.CORE or scheduler_output.fused_token:
                 end_depth = scheduler_output.core_end_depth
                 work.completed_depth = span.depth if end_depth is None else end_depth
             exited = bool(exit_depths) and exit_depths[index] is not None

@@ -50,7 +50,10 @@ class LoopExecution:
     draft_state: dict[str, dict[int, object]]
     graphs: LoopCudaGraphs | None = None
     core_end_depth: int | None = field(init=False, default=None)
+    fused_token: bool = field(init=False, default=False)
     prepared_batch: PreparedBatch | None = field(init=False, default=None)
+    # A fused forward can reuse the graph layout even without reusable input rows.
+    graph_cache: _PreparedGraphCache | None = field(init=False, default=None)
     release_uva_inputs: Callable[[], None] | None = field(init=False, default=None)
     padded_tokens: int | None = field(init=False, default=None)
     padded_graph_mode: CUDAGraphMode | None = field(init=False, default=None)

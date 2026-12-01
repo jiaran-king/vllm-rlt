@@ -478,11 +478,15 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             for layer in self.model.layers:
                 _bind_uniform_decode_plan(layer.attn)
             self._rlt_uniform_decode_plan = True
-        if step.op is LoopOp.PRELUDE and inputs_embeds is None:
-            inputs_embeds = self.model.embed_input_ids(input_ids)
-        return self._forward_step(step, positions, inputs_embeds)
+        if step.fused_token:
+            try:
+                step.op = LoopOp.PRELUDE
+                return self._forward_step(step, input_ids, positions, inputs_embeds)
+            finally:
+                step.op = LoopOp.CODA
+        return self._forward_step(step, input_ids, positions, inputs_embeds)
 
-    def _forward_step(self, step: LoopExecution, positions, inputs_embeds):
+    def _forward_step(self, step: LoopExecution, input_ids, positions, inputs_embeds):
         model = self.model
         core = model.loop_core
         # Within the scaling floor the native formula yields exactly 1.
@@ -516,8 +520,11 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         if prepared is not None and not prepared.keep_model_state:
             prepared = None
         if step.op is LoopOp.PRELUDE:
-            if prepared is not None:
+            if prepared is not None and not step.fused_token:
                 prepared.unpack_state()
+            step.graph_stack = None
+            if inputs_embeds is None:
+                inputs_embeds = model.embed_input_ids(input_ids)
             stack = inputs_embeds.new_empty((model._max_loop_blocks() + 1, *inputs_embeds.shape))
             stack[0].copy_(inputs_embeds)
             blocks, inputs = self._execute_layers(
@@ -545,6 +552,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 blocks,
                 uses_graph_stack=step.graph_stack is not None,
             )
+            if step.fused_token:
+                step.op = LoopOp.CORE
         else:
             pending = prepared.packed_state if prepared is not None else None
             if pending is not None:
@@ -554,23 +563,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 state = pending.state
             else:
                 state = self._take_state(step)
-            if step.op is LoopOp.CODA:
-                _, inputs = self._execute_layers(
-                    step,
-                    range(core.stop, len(model.layers)),
-                    0,
-                    state.stack,
-                    state.num_blocks,
-                    state.inputs,
-                    None,
-                    len(model.layers),
-                    0,
-                    positions,
-                    scale_tau,
-                    plan,
-                )
-                return inputs[0]
 
+        if step.op is LoopOp.CORE:
             span = step.ordered[0]
             start_depth = span.depth
             end_depth = step.core_end_depth if step.core_end_depth is not None else start_depth
@@ -639,6 +633,26 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                         else:
                             state.store_rows(step.ordered, step.draft_state)
                     self._continue_core(state, prelude_dests)
+            if step.fused_token:
+                step.op = LoopOp.CODA
+
+        if step.op is LoopOp.CODA:
+            step.graph_stack = None
+            _, inputs = self._execute_layers(
+                step,
+                range(core.stop, len(model.layers)),
+                0,
+                state.stack,
+                state.num_blocks,
+                state.inputs,
+                None,
+                len(model.layers),
+                0,
+                positions,
+                scale_tau,
+                plan,
+            )
+            return inputs[0]
 
         if prepared is None:
             self._store_state_rows(step, state, step.ordered)

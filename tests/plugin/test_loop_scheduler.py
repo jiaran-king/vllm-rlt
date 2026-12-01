@@ -170,10 +170,13 @@ def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(sche
     assert coda.op is LoopOp.CODA and coda.spans[0].sample
     assert complete(scheduler, coda)[0].outputs[0].new_token_ids == [42]
     assert requested.num_computed_tokens == 3
-    complete(scheduler, scheduler.schedule())
     plan = scheduler.schedule()
-    assert plan.op is LoopOp.CORE and plan.spans[0].last_core
+    assert plan.op is LoopOp.CODA and plan.fused_token and plan.core_end_depth == 0
+    assert plan.spans[0].last_core and plan.spans[0].sample
     assert not plan.spans[0].prefill
+    assert scheduler.kv.get_block_ids("a") == blocks
+    assert complete(scheduler, plan)[0].outputs[0].new_token_ids == [42]
+    assert requested.num_computed_tokens == 4
 
 
 def test_a_core_batch_can_include_multiple_depths(scheduler_factory):
@@ -1053,67 +1056,98 @@ def test_async_prior_result_does_not_enqueue_coda_twice(scheduler_factory):
     assert complete(scheduler, coda)[0].outputs[0].new_token_ids == [42]
 
 
-@pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])
-@pytest.mark.parametrize("speculate", (False, True))
+@pytest.mark.parametrize("outcome", ["continue", "stop", "eos", "abort", "length"])
+@pytest.mark.parametrize("path", ("legacy", "fused", "speculative"))
 def test_async_decode_uses_coda_device_token_before_cpu_output(
     scheduler_factory,
     outcome,
-    speculate,
+    path,
 ):
     from vllm.v1.request import RequestStatus
 
     scheduler = scheduler_factory(
         async_scheduling=True,
-        speculate=speculate,
-        additional_config={"rlt_speculative_tokens": 8} if speculate else None,
+        speculate=path == "speculative",
+        additional_config={
+            "rlt_scheduler_policy": "legacy" if path == "legacy" else "v1",
+            "rlt_speculative_tokens": 8 if path == "speculative" else 1,
+        },
     )
+    fused = path == "fused"
+    pool = scheduler.kv.block_pool
+    initial_free = pool.get_num_free_blocks()
     requested = request(
         "a",
         loops=1,
         max_tokens=2 if outcome == "length" else 3,
         stop_token_ids=[43] if outcome == "stop" else None,
     )
+    if outcome == "eos":
+        requested.sampling_params.update_from_generation_config({}, eos_token_id=43)
     scheduler.add_request(requested)
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     assert list(requested.output_token_ids) == [42]
-    complete(scheduler, scheduler.schedule())  # Decode Prelude.
-    complete(scheduler, scheduler.schedule())  # One request-level CORE.
+    if not fused:
+        complete(scheduler, scheduler.schedule())  # Decode Prelude.
+        complete(scheduler, scheduler.schedule())  # One request-level CORE.
 
     coda = scheduler.schedule()
     assert coda.op is LoopOp.CODA and coda.spans[0].token_start == 3
+    assert coda.fused_token is fused
     assert requested.num_output_placeholders == 1
-    prelude = scheduler.schedule()
+    lookahead = scheduler.schedule()
     if outcome == "length":
-        assert prelude.op is None
+        assert lookahead.op is None
         assert complete(scheduler, coda)[0].outputs[0].new_token_ids == [42]
         assert not scheduler.has_request("a")
+        assert not requested.num_output_placeholders and pool.get_num_free_blocks() == initial_free
         return
 
-    assert prelude.op is LoopOp.PRELUDE
-    assert prelude.spans[0].token_start == 4 and prelude.spans[0].input_token is None
-    assert prelude.scheduled_cached_reqs.num_computed_tokens == [4]
-    assert prelude.scheduled_cached_reqs.new_block_ids[0][0]
-    assert prelude.scheduled_cached_reqs.new_token_ids == []
+    assert lookahead.op is (LoopOp.CODA if fused else LoopOp.PRELUDE)
+    assert lookahead.fused_token is fused
+    assert lookahead.spans[0].token_start == 4 and lookahead.spans[0].input_token is None
+    cached = lookahead.scheduled_cached_reqs
+    assert cached.req_ids == ["a"] and cached.num_computed_tokens == [4]
+    assert cached.num_output_tokens == [1] and cached.new_token_ids == []
+    assert cached.new_block_ids == [([scheduler.kv.get_block_ids("a")[0][-1]],)]
     assert requested.num_computed_tokens == 3 and list(requested.output_token_ids) == [42]
-    assert scheduler.schedule().op is None  # CORE must wait for Coda confirmation.
+    assert requested.num_output_placeholders == 1 + int(fused)
+    assert scheduler.schedule().op is None
+    allocated_free = pool.get_num_free_blocks()
     if outcome == "abort":
         scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
     outputs = complete(scheduler, coda, token=43)
-    assert scheduler.has_request("a")  # The submitted Prelude still owns its KV.
+    assert scheduler.has_request("a") and pool.get_num_free_blocks() == allocated_free
     if outcome == "abort":
         assert not outputs
     else:
-        assert outputs[0].outputs[0].new_token_ids == [43]
-        assert requested.num_computed_tokens == 4 and requested.num_output_placeholders == 0
-    assert not complete(scheduler, prelude)
+        out = outputs[0].outputs[0]
+        assert out.new_token_ids == [43]
+        if outcome in ("stop", "eos"):
+            assert str(out.finish_reason) == "stop"
+            assert out.stop_reason == (43 if outcome == "stop" else None)
+        else:
+            assert out.finish_reason is None
+        assert requested.num_computed_tokens == 4 and requested.num_output_placeholders == int(
+            fused
+        )
+    result = complete(scheduler, lookahead, token=44)
 
     if outcome == "continue":
-        core = scheduler.schedule()
-        assert core.op is LoopOp.CORE and core.spans[0].last_core
-        assert core.spans[0].token_start == 4
+        if fused:
+            assert result[0].outputs[0].new_token_ids == [44] and not scheduler.has_request("a")
+        else:
+            assert not result
+            core = scheduler.schedule()
+            assert core.op is LoopOp.CORE and core.spans[0].last_core
+            assert core.spans[0].token_start == 4
     else:
-        assert not scheduler.has_request("a")
+        assert not result and not scheduler._states and not scheduler._in_flight
+        assert list(requested.output_token_ids) == ([42] if outcome == "abort" else [42, 43])
+        assert pool.get_num_free_blocks() == initial_free
+        if fused:
+            assert requested.num_output_placeholders == 0
         assert scheduler.schedule().finished_req_ids == {"a"}
 
 

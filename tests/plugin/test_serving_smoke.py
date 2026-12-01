@@ -63,7 +63,11 @@ def test_mixed_request_depths_match_trace(inkling_service):
         with ThreadPoolExecutor(max_workers=len(depths)) as pool:
             requests = [pool.submit(_serve, endpoint, model, 8, depth) for depth in depths]
             results = [request.result() for request in requests]
-        trace_lines = [line for line in trace if "rlt step core " in line]
+        trace_lines = [
+            line
+            for line in trace
+            if "rlt step core " in line or ("rlt step coda " in line and "fused_token=True" in line)
+        ]
 
     outputs = [result["choices"][0]["token_ids"] for result in results]
     assert all(len(tokens) == 8 for tokens in outputs)
@@ -74,12 +78,16 @@ def test_mixed_request_depths_match_trace(inkling_service):
             rf"request_id='{re.escape(result['id'])}-0(?:-[^']+)?', "
             r"token_start=(\d+), token_count=(\d+), depth=(\d+), prefill=(True|False)"
         )
-        events = Counter(
-            (pos, int(loop), prompt == "True")
-            for line in trace_lines
-            for position, count, loop, prompt in pattern.findall(line)
-            for pos in range(int(position), int(position) + int(count))
-        )
+        events = Counter()
+        for line in trace_lines:
+            end = re.search(r"core_end_depth=(\d+)", line)
+            for position, count, depth, prompt in pattern.findall(line):
+                last = int(end[1]) if end else int(depth)
+                events.update(
+                    (pos, loop, prompt == "True")
+                    for pos in range(int(position), int(position) + int(count))
+                    for loop in range(int(depth), last + 1)
+                )
         expected = Counter(
             (position, loop, True) for position in range(len(_PROMPT)) for loop in range(3)
         )
