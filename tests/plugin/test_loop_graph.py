@@ -524,6 +524,78 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
     assert graphs.padded_piecewise_size(129) is None
 
 
+@pytest.mark.parametrize(
+    ("extensible", "layout_name", "grouped"),
+    (
+        (True, "LBNHC", True),
+        (True, "LBHNC", True),
+        (True, "BLNHC", False),
+        (True, "LHBNC", False),
+        (False, "LBNHC", False),
+    ),
+)
+def test_compact_core_warmup_matches_committed_kv_storage(
+    monkeypatch, extensible, layout_name, grouped
+):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_rlt.models.inkling2 import kv_cache_view
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
+
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name]
+        ),
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[],
+            prefill_cudagraph_capture_token_sizes=[8, 16],
+            max_cudagraph_capture_size=16,
+            max_decode_cudagraph_capture_tokens=None,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16, max_num_batched_tokens=16),
+        model_config=SimpleNamespace(max_model_len=16),
+        kv_transfer_config=None,
+        lora_config=None,
+    )
+    runner = SimpleNamespace(
+        _prefill_pipeline=True,
+        _supports_input_layout=lambda spans: True,
+        extensible_kv_cache=object() if extensible else None,
+        fast_prefill=None,
+        get_model=lambda: SimpleNamespace(model=object()),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    graphs = LoopCudaGraphs(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    packed_cache = SimpleNamespace(available=True)
+    monkeypatch.setattr(kv_cache_view, "PackedInklingCache", lambda model: packed_cache)
+    monkeypatch.setattr(graphs, "_warm_shape", lambda *args: None)
+    replayed = []
+    monkeypatch.setattr(graphs, "_replay_core_graph", lambda tokens, *args: replayed.append(tokens))
+
+    def warm_grouped(runner, tokens):
+        graphs.compact_core_graphs[tokens] = object(), ()
+
+    def warm_packed(runner, tokens, cache):
+        assert cache is packed_cache
+        inputs = SimpleNamespace(stage=lambda positions, execution: True, finish=lambda _: None)
+        graphs.packed_core_graphs[tokens] = object(), inputs
+
+    monkeypatch.setattr(graphs, "_warm_compact_core", warm_grouped)
+    monkeypatch.setattr(graphs, "_warm_packed_core", warm_packed)
+    graphs.warmup(runner, LoopLayout(3, True, True, True))
+
+    assert sorted(graphs.compact_core_graphs) == ([8, 16] if grouped else [])
+    assert sorted(graphs.packed_core_graphs) == ([] if grouped else [8, 16])
+    assert graphs.padded_compact_size(9, packed=False) == (16 if grouped else None)
+    assert graphs.padded_compact_size(9, packed=True) == 16
+    assert graphs.replay_compact_core(16) is grouped
+    assert graphs.replay_packed_core(torch.empty(16), object()) is not grouped
+    assert replayed == [16]
+
+
 def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
