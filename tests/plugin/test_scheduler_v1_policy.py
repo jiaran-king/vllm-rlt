@@ -1,7 +1,7 @@
 """Stage 1 decision fixtures, with real KV reservations and scheduler receipts."""
 
 from argparse import ArgumentParser
-from collections import deque
+from collections import Counter, deque
 from dataclasses import replace
 
 import pytest
@@ -889,16 +889,79 @@ def test_pd_queues_stats_request_order_and_aging_are_independent(make_v1, policy
 
 
 @pytest.mark.parametrize("unified", [True, False])
-def test_variable_depth_coda_merge_requires_matching_worker_class(make_v1, unified):
+@pytest.mark.parametrize("loops", [2, 3])
+def test_variable_depth_coda_merge_requires_matching_worker_class(make_v1, unified, loops):
     s = make_v1(additional_config={"rlt_unified_coda": unified})
     seed(s, "coda", CODA, decode=True, depth=0, loops=1)
-    seed(s, "ending", CORE, decode=True, depth=1, loops=2)
+    seed(s, "ending", CORE, decode=True, depth=1, loops=loops)
     if unified:
-        plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
-        complete(s, plan)
-        assert set(dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens) == {"coda", "ending"}
+        for depth in range(1, loops):
+            plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
+            assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", depth)]
+            complete(s, plan)
+        assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1, "ending": 1}
     else:
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
+
+
+@pytest.mark.parametrize("loops", [2, 3])
+@pytest.mark.parametrize("core_priority", [-1, 0])
+def test_coda_merge_respects_request_priority(make_v1, loops, core_priority):
+    s = make_v1(policy="priority")
+    seed(s, "coda", CODA, decode=True, depth=0, loops=1, priority=-1)
+    seed(s, "core", CORE, decode=True, depth=1, loops=loops, priority=core_priority)
+
+    if core_priority == -1:
+        assert dispatch(s, Op.CORE_FOR_CODA_MERGE).num_scheduled_tokens == {"core": 1}
+    else:
+        assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
+
+
+@pytest.mark.parametrize("blocker", ["prelude", "aging"])
+def test_coda_lookahead_yields_to_refill_or_aging(make_v1, blocker):
+    s = make_v1(additional_config={"rlt_v1_aging_steps": 4})
+    coda = seed(s, "coda", CODA, decode=True, depth=0, loops=1, max_tokens=2)
+    seed(s, "core", CORE, decode=True, depth=1, loops=3)
+    if blocker == "prelude":
+        seed(s, "refill", PRE, decode=True)
+    else:
+        s._dispatch_step = 2
+        next(iter(coda.spans.values())).ready_dispatch = 0
+
+    assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
+
+
+def test_w6_c8_bimodal_dispatches_one_coda_per_token(make_v1):
+    length = 128
+    s = make_v1(
+        tokens=8 * length,
+        async_scheduling=True,
+        max_model_len=2 * length,
+        num_kv_blocks=1024,
+    )
+    requests = [
+        request(str(i), loops=1 + 2 * (i % 2), prompt=[1] * length, max_tokens=length)
+        for i in range(8)
+    ]
+    for req in requests:
+        s.add_request(req)
+
+    pending = deque()
+    counts = Counter()
+    for _ in range(6 * length + 8):
+        if s.has_requests():
+            plan = s.schedule()
+            pending.append(plan)
+            if plan.op is not None:
+                counts[plan.op] += 1
+        if pending and (len(pending) == 2 or not s.has_requests()):
+            complete(s, pending.popleft())
+        if not pending and not s.has_requests():
+            break
+
+    assert not pending and not s.has_requests()
+    assert counts == {PRE: length, CORE: 3 * length, CODA: length}
+    assert all(req.num_output_tokens == length for req in requests)
 
 
 @pytest.mark.parametrize("policy", ["legacy", "v1"])

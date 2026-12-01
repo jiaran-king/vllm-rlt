@@ -33,6 +33,8 @@ def scheduler_factory():
         decode_graph_sizes=(),
         max_num_seqs=4,
         max_num_batched_tokens=16,
+        max_model_len=64,
+        num_kv_blocks=64,
         additional_config=None,
         sliding_window=None,
     ):
@@ -52,7 +54,7 @@ def scheduler_factory():
                 policy=policy,
                 long_prefill_token_threshold=long_prefill_token_threshold,
             ),
-            model_config=SimpleNamespace(hf_text_config=text, max_model_len=64),
+            model_config=SimpleNamespace(hf_text_config=text, max_model_len=max_model_len),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -93,7 +95,7 @@ def scheduler_factory():
                 )
             )
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
-        return scheduler_cls(config, KVCacheConfig(64, [], groups), None, 4, 4)
+        return scheduler_cls(config, KVCacheConfig(num_kv_blocks, [], groups), None, 4, 4)
 
     return make
 
@@ -696,7 +698,7 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(
         scheduler.max_num_seqs = 2
 
     plan = scheduler.schedule()
-    if case in ("same_target", "same_graph_width") or (case == "lower_priority" and policy == "v1"):
+    if case in ("same_target", "same_graph_width"):
         producer = "d" if case == "same_graph_width" else "bcd"
         assert plan.op is LoopOp.CORE and set(plan.num_scheduled_tokens) == set(producer)
         complete(scheduler, plan)
@@ -747,9 +749,14 @@ def test_next_core_batch_can_use_newly_ready_rows(scheduler_factory, async_sched
     assert plan.op is LoopOp.CORE
     assert {(span.request_id, span.depth) for span in plan.spans} == {("c", 2), ("d", 0)}
     complete(scheduler, plan)
+    for depth in (1, 2):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE
+        assert [(span.request_id, span.depth) for span in plan.spans] == [("d", depth)]
+        complete(scheduler, plan)
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CODA
-    assert set(plan.num_scheduled_tokens) == {"a", "b", "c"}
+    assert set(plan.num_scheduled_tokens) == set("abcd")
 
 
 def test_coda_never_waits_for_an_outstanding_core(scheduler_factory):

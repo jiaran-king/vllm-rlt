@@ -29,6 +29,7 @@ class Candidate:
     # For a merge, retain the ready side of the proposed successor dispatch.
     target: list[ReadyWork] = field(default_factory=list)
     required: ReadyWork | None = None
+    coda_step_limit: int = 1
 
 
 def rows(items):
@@ -417,14 +418,21 @@ class BatchBuilder:
             item.state, work, LoopOp.CORE, 0, work.count, work.prefill, item.rank, item.since
         )
 
-    def _exits_to_coda(self, item, target_key):
+    def _exits_to_coda(self, item, target_key, step_limit):
         w = item.progress
         if w is None or next(iter(item.state.spans.values())) is not w:
             return False  # An earlier chunk owns the next commit position.
-        draft = self.scheduler._proposes_draft(w)
-        return (draft or (not w.adaptive and item.depth + 1 == w.depth_limit)) and (
-            self.scheduler._coda_key(item, draft) == target_key
-        )
+        s = self.scheduler
+        draft = s._proposes_draft(w)
+        if step_limit == 1:
+            exits = draft or (not w.adaptive and item.depth + 1 == w.depth_limit)
+        else:
+            exits = (
+                not draft
+                and s._ordinary_decode(item)
+                and 0 < w.depth_limit - item.depth <= step_limit
+            )
+        return exits and s._coda_key(item, draft) == target_key
 
     def _continues_to_prelude(self, item):
         w, req = item.progress, item.state.request
@@ -468,8 +476,15 @@ class BatchBuilder:
             return True
         head = target[0]
         if op is ScheduleOp.CORE_FOR_CODA_MERGE:
+            if self.scheduler._priority_policy:
+                coda_rank = self.queues.coda.ordered[0].rank
+                if any(i.rank > coda_rank for i in work):
+                    return False
             key = self.scheduler._coda_key(head, head.progress.draft_coda)
-            incoming = [i for i in work if self._exits_to_coda(i, key)]
+            step_limit = candidate.coda_step_limit
+            incoming = [i for i in work if self._exits_to_coda(i, key, step_limit)]
+            if step_limit > 1 and len(incoming) != len(work):
+                return False
         elif op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
             key = self.scheduler._block_batch_key(head)
             incoming = [
@@ -566,22 +581,41 @@ class BatchBuilder:
             for work in self._core_packs(cross=True, full_only=True):
                 yield Candidate(work)
         elif op is ScheduleOp.CORE_FOR_CODA_MERGE:
-            stats = q.coda.stats
-            if not stats.ready_slots or not q.core_stats.known_exit_slots:
+            if not q.coda.ordered or not q.core_work:
                 return
+            s = self.scheduler
+            known_exits = q.core_stats.known_exit_slots
+            # Keep refill and first-token delivery eligible without another CORE round.
+            can_wait = s._unified_coda and not (q.prelude.ordered or q.coda.prefill)
+            if not (known_exits or can_wait):
+                return
+            stats = q.coda.stats
             if len(q.coda_by_key) == 1 and not dispatch_saving(
                 stats.ready_tokens, stats.ready_slots, 1, 1, self.tokens, self.slots
             ):
                 return  # Even one exit would add a dispatch to this sampler class.
-            for key, target in q.coda_by_key.items():
-                exits = [
-                    i
-                    for i in q.exits_by_coda.get(key, ())
-                    if next(iter(i.state.spans.values())) is i.progress
-                ]
-                if exits:
-                    for work in self._core_packs(cross=self.can_cross, prefer=exits):
-                        yield Candidate(work, target)
+            if known_exits:
+                for key, target in q.coda_by_key.items():
+                    exits = [
+                        i
+                        for i in q.exits_by_coda.get(key, ())
+                        if next(iter(i.state.spans.values())) is i.progress
+                    ]
+                    if exits:
+                        for work in self._core_packs(cross=self.can_cross, prefer=exits):
+                            yield Candidate(work, target)
+            if not can_wait:
+                return
+            head = q.coda.ordered[0]
+            if head.progress.draft_coda or head.progress.block is not None:
+                return
+            # Leave a dispatch for CODA before the oldest waiter ages.
+            steps_left = stats.oldest_ready_dispatch + self.config.v1_aging_steps - s._dispatch_step
+            step_limit = min(3, steps_left - 1)
+            if step_limit > 1:
+                target = q.coda_by_key[s._coda_key(head, False)]
+                for work in self._core_packs(cross=False):
+                    yield Candidate(work, target, coda_step_limit=step_limit)
         elif op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
             core0 = q.core[0]
             if not q.prelude.ordered or not core0.ordered:
