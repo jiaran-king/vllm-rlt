@@ -25,7 +25,7 @@ from vllm_rlt.config import (
 from vllm_rlt.core.batch_builder import BatchBuilder
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
-from vllm_rlt.core.policy import ScheduleOp, policy_order
+from vllm_rlt.core.policy import ScheduleOp, is_full, policy_order
 from vllm_rlt.core.queue import ReadyQueueView
 from vllm_rlt.core.queue import ReadyWork as _ReadyWork
 from vllm_rlt.core.request import LoopRequest
@@ -374,6 +374,12 @@ class LoopScheduler(SchedulerInterface):
         self._last_selected_op = None
         if not ready:
             return [], None
+        if (
+            len(ready) == 1
+            and len(self._states) == 1
+            and (single := self._select_single_v1(ready[0])) is not None
+        ):
+            return single
         failed = {}
         builder = BatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
@@ -406,9 +412,50 @@ class LoopScheduler(SchedulerInterface):
                 if op not in (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT):
                     break
 
+        return self._reclaim_v1_entries(failed.values())
+
+    def _select_single_v1(self, item):
+        if (
+            not self.layout.has_prelude
+            or self.self_speculation
+            or self.split_prefill_coda
+            or self._dispatch_step - item.since >= self.options.v1_aging_steps
+            or not 0 < item.rows <= self.max_num_scheduled_tokens
+        ):
+            return None
+        state, work = item.state, item.progress
+        if item.op is LoopOp.PRELUDE:
+            if work is not None:
+                return None
+            if item.prefill and self._mixed_prefill_core:
+                last = next(reversed(state.spans.values()), None)
+                start = last.start + last.count if last else state.request.num_computed_tokens
+                if start + item.rows < state.request.num_prompt_tokens:
+                    return None  # The builder may append another prompt chunk.
+            work = self._reserve_span(state, item.rows, [], allow_preemption=False)
+            if work is None:
+                if state.request.status != RequestStatus.RUNNING:
+                    self.kv.free(state.request)
+                # The sole failed entry was the last ordinary policy option.
+                return self._reclaim_v1_entries((item,))
+            op = ScheduleOp.PRELUDE_SUBMIT
+        elif work is None:
+            return None
+        elif item.op is LoopOp.CODA:
+            op = ScheduleOp.CODA_SUBMIT
+        elif self.options.v1_enable_full_core and is_full(
+            item.rows, 1, self.max_num_scheduled_tokens, self.max_num_seqs
+        ):
+            op = ScheduleOp.SAME_DEPTH_CORE_FULL
+        else:
+            op = ScheduleOp.CORE_BEST_EFFORT
+        self._last_selected_op = op
+        return [(state, self._make_span(state.request, work, item.op))], item.op
+
+    def _reclaim_v1_entries(self, failed):
         # A smaller legal entry can make progress under page pressure. Evict
         # only for running requests, after all non-preempting choices failed.
-        blocked = sorted(failed.values(), key=_ReadyWork.request_order)
+        blocked = sorted(failed, key=_ReadyWork.request_order)
         minimum = ((i, 1, False) for i in blocked if i.prefill and i.rows > 1)
         reclaim = (
             (i, i.rows, True)

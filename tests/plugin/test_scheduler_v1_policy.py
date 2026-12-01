@@ -451,6 +451,50 @@ def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens
     assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"waiting": work.count}
 
 
+@pytest.mark.parametrize("aging", (None, 4), ids=("default16", "explicit4"))
+@pytest.mark.parametrize("overdue", (False, True))
+def test_single_core_preserves_full_and_aging_selection(make_v1, monkeypatch, aging, overdue):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    settings = {} if aging is None else {"rlt_v1_aging_steps": aging}
+    s = make_v1(slots=1, additional_config=settings)
+    state = seed(s, "decode", CORE, decode=True)
+    next(iter(state.spans.values())).ready_dispatch = 0
+    s._dispatch_step = (16 if aging is None else aging) - int(not overdue)
+    if not overdue:
+
+        def unexpected_builder(*args):
+            pytest.fail("a sole non-overdue CORE should bypass batch construction")
+
+        monkeypatch.setattr(scheduler_module, "BatchBuilder", unexpected_builder)
+    op = Op.AGING_SUBMIT if overdue else Op.SAME_DEPTH_CORE_FULL
+    assert dispatch(s, op).num_scheduled_tokens == {"decode": 1}
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_single_prelude_reuses_failed_admission_recovery(make_v1, monkeypatch, async_scheduling):
+    s = make_v1(async_scheduling=async_scheduling)
+    s.add_request(request("prompt", prompt=list(range(9))))
+    allocate = s.kv.allocate_slots
+    attempts = []
+
+    def only_one(req, count, *args, **kwargs):
+        attempts.append(count)
+        return allocate(req, count, *args, **kwargs) if count == 1 else None
+
+    monkeypatch.setattr(s.kv, "allocate_slots", only_one)
+    plan = dispatch(s, Op.PRELUDE_SUBMIT)
+    assert plan.num_scheduled_tokens == {"prompt": 1}
+    assert attempts == [9, 1]
+
+
+def test_single_prelude_retains_prompt_extensions(make_v1):
+    s = make_v1(tokens=16, slots=4, long_prefill_token_threshold=4)
+    s.add_request(request("prompt", prompt=list(range(20))))
+    plan = dispatch(s, Op.PRELUDE_SUBMIT)
+    assert [(span.token_start, span.token_count) for span in plan.spans] == [(0, 4), (4, 4), (8, 4)]
+
+
 def test_staggered_spec4_c16_verification_at_both_aging_thresholds(make_v1):
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
