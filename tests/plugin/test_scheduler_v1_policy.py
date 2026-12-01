@@ -495,6 +495,35 @@ def test_single_prelude_retains_prompt_extensions(make_v1):
     assert [(span.token_start, span.token_count) for span in plan.spans] == [(0, 4), (4, 4), (8, 4)]
 
 
+@pytest.mark.parametrize(
+    ("stage", "tokens", "slots", "op"),
+    [
+        (PRE, 4, 4, Op.PRELUDE_SUBMIT),
+        (CORE, 2, 4, Op.SAME_DEPTH_CORE_FULL),
+        (CORE, 4, 2, Op.SAME_DEPTH_CORE_FULL),
+        (CORE, 4, 4, Op.CORE_BEST_EFFORT),
+        (CODA, 4, 4, Op.CODA_SUBMIT),
+    ],
+)
+def test_uniform_batch_bypasses_builder_in_request_order(
+    make_v1, monkeypatch, stage, tokens, slots, op
+):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    s = make_v1(tokens=tokens, slots=slots, policy="priority")
+    for name, priority in (("last", 1), ("first", 0)):
+        state = seed(s, name, CODA if stage is PRE else stage, decode=True, priority=priority)
+        state.request.arrival_time = 0
+    if stage is PRE:
+        complete(s, dispatch(s, Op.CODA_SUBMIT))
+
+    def unexpected_builder(*args):
+        pytest.fail("eligible uniform work should bypass batch construction")
+
+    monkeypatch.setattr(scheduler_module, "BatchBuilder", unexpected_builder)
+    assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]
+
+
 def test_staggered_spec4_c16_verification_at_both_aging_thresholds(make_v1):
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 

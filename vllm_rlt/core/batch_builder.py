@@ -81,19 +81,21 @@ class BatchBuilder:
     @cached_property
     def coda_pack(self):
         groups = self.queues.coda_by_key
-        if len(groups) <= 1:
-            return self.pack(self.queues.coda.ordered)
-        group = min(
-            groups.values(),
-            key=lambda group: (
-                group[0].rank,
-                -min(len(group), self.slots),
-                -min(rows(group), self.tokens),
-                group[0].since,
-                group[0].request_order(),
-            ),
-        )
-        return self.pack(group)
+        group = self.queues.coda.ordered
+        if len(groups) > 1:
+            group = min(
+                groups.values(),
+                key=lambda group: (
+                    group[0].rank,
+                    -min(len(group), self.slots),
+                    -min(rows(group), self.tokens),
+                    group[0].since,
+                    group[0].request_order(),
+                ),
+            )
+        # One sampler class and at most the oldest ready CODA per owner.
+        work, _ = self.scheduler._take_work(group, self.prefill_capacity)
+        return work
 
     def _decode_room(self, candidates, required):
         """Reserve both dimensions before slicing the first prefill entry."""
@@ -189,10 +191,11 @@ class BatchBuilder:
         keys = set()
         anchor = items[0]
         stage = anchor.op
-        block = s._block_batch_key(anchor)
+        blockwise = s.speculative_tokens > 1
+        block = s._block_batch_key(anchor) if blockwise else None
         coda = s._coda_key(anchor, anchor.progress.draft_coda) if stage is LoopOp.CODA else None
         mixed_depth = contains_prefill = False
-        ordinary = True
+        ordinary = stage is LoopOp.CORE and cross and s._cross_depth_decode
         deferred = []
         # A prefill admitted later in the first pass can legalize cross-depth
         # decode rows even when the worker has no pure cross-depth decode path.
@@ -200,7 +203,7 @@ class BatchBuilder:
             for item in source:
                 if not budget or len(chosen) == slots:
                     return chosen
-                owner = item.request_id
+                owner = item.state.request.request_id
                 key = owner, item.depth
                 if key in keys:
                     continue
@@ -216,7 +219,7 @@ class BatchBuilder:
                     continue
                 different = item.depth != anchor.depth
                 if stage is LoopOp.CORE:
-                    if s._block_batch_key(item) != block:
+                    if blockwise and s._block_batch_key(item) != block:
                         continue
                     if different:
                         if not cross or block is not None:

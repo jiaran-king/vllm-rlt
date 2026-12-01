@@ -11,7 +11,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.output import CachedRequestData, IterationDetails, NewRequestData
+from vllm.v1.core.sched.output import IterationDetails, NewRequestData
 from vllm.v1.core.sched.utils import check_stop
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
@@ -277,6 +277,8 @@ class LoopScheduler(SchedulerInterface):
             log_stats=log_stats,
         )
         self._states: dict[str, _RequestState] = {}
+        # Count queued and in-flight prefills until commit, rollback or release.
+        self._active_prefill_spans = 0
         self._schedule_step = 0
         self._in_flight: dict[int, tuple[_Submission, ...]] = {}
         self._finished: set[str] = set()
@@ -342,7 +344,8 @@ class LoopScheduler(SchedulerInterface):
         self._schedule_step += 1
         capacity = self._prefill_capacity()
         ready = self._ready_work(throttle_prefills, capacity)
-        if self._v1_ops:
+        v1 = self._v1_ops
+        if v1:
             selected, selected_op = self._select_v1(ready, capacity, throttle_prefills)
         else:
             selected, selected_op = [], None
@@ -354,39 +357,44 @@ class LoopScheduler(SchedulerInterface):
                     self._remember_skips(ready, selected, failed)
                     break
 
-        output = (
-            LoopSchedulerOutput.for_step(selected_op, (span for _, span in selected))
-            if selected_op is not None
-            else LoopSchedulerOutput.make_empty()
-        )
+        output = LoopSchedulerOutput.make_empty()
+        output.op = selected_op
         output.finished_req_ids, self._finished = self._finished, set()
         output.discarded_states, self._discarded_states = self._discarded_states, {}
         cached = output.scheduled_cached_reqs
+        counts = output.num_scheduled_tokens
         context_requests = 0
         context_tokens = 0
         submissions = []
-        emitted_requests = set()
+        spans = []
         for state, span in selected:
             request = state.request
+            request_id = span.request_id
             work = state.spans[span.token_start]
-            if span.request_id not in emitted_requests:
+            previous = counts.get(request_id)
+            if previous is None:
+                counts[request_id] = span.token_count
                 if not state.known_to_worker:
                     output.scheduled_new_reqs.append(
                         NewRequestData.from_request(
                             request,
-                            self.kv.get_block_ids(span.request_id),
+                            self.kv.get_block_ids(request_id),
                             list(request.all_token_ids),
                         )
                     )
                     state.known_to_worker = True
                 else:
-                    self._append_cached_request(
-                        cached,
-                        state,
-                        span.token_start if work.awaiting_coda_at is not None else None,
+                    cached.req_ids.append(request_id)
+                    cached.new_block_ids.append(state.newly_allocated)
+                    cached.num_computed_tokens.append(
+                        span.token_start
+                        if work.awaiting_coda_at is not None
+                        else request.num_computed_tokens
                     )
+                    cached.num_output_tokens.append(request.num_output_tokens)
                 state.newly_allocated = None
-                emitted_requests.add(span.request_id)
+            else:
+                counts[request_id] = previous + span.token_count
             if span.prefill:
                 context_requests += 1
                 context_tokens += span.token_count
@@ -394,13 +402,16 @@ class LoopScheduler(SchedulerInterface):
             assert selected_op is not None
             work.ready_since = 0
             work.skips = 0
-            if self._v1_ops:
+            if v1:
                 work.ready_dispatch = None
             advanced = self._on_submit(state, work, selected_op, span)
+            spans.append(span)
             submissions.append(_Submission(state, work, span, advanced))
         if submissions:
             self._in_flight[id(output)] = tuple(submissions)
             self._dispatch_step += 1
+        output.spans = tuple(spans)
+        output.total_num_scheduled_tokens = sum(counts.values())
         output.iteration_details = IterationDetails(
             num_prefill_requests=context_requests,
             num_prefill_tokens=context_tokens,
@@ -420,9 +431,25 @@ class LoopScheduler(SchedulerInterface):
         ):
             return single
         failed = {}
+        ops = self._v1_ops
+        uniform_op = self._uniform_v1_op(ready)
+        if uniform_op is not None:
+            ready.sort(key=_ReadyWork.request_order)
+            stage = ready[0].op
+            if stage is not LoopOp.PRELUDE:
+                self._last_selected_op = uniform_op
+                return self._make_v1_spans(ready), stage
+            selected = self._reserve_decode_preludes(ready, failed)
+            if selected:
+                self._last_selected_op = uniform_op
+                return selected, stage
+            # Match the failed PRELUDE_SUBMIT retry, including reconsidering
+            # waiting entries and reclaiming pages after all ordinary choices.
+            ready = self._ready_work(throttle_prefills, capacity, failed)
+            ops = (uniform_op,)
         builder = BatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
-        for op in self._v1_ops:
+        for op in ops:
             if op is ScheduleOp.CODA_SUBMIT and (
                 self.speculative_tokens > 1 or self.decode_pipeline
             ):
@@ -491,6 +518,74 @@ class LoopScheduler(SchedulerInterface):
         self._last_selected_op = op
         return [(state, self._make_span(state.request, work, item.op))], item.op
 
+    def _uniform_v1_op(self, ready):
+        if self.decode_pipeline or len(ready) > self.max_num_seqs:
+            return None
+        first = ready[0]
+        stage = first.op
+        cutoff = self._dispatch_step - self.options.v1_aging_steps
+        if stage is LoopOp.PRELUDE:
+            if len(ready) <= self.max_num_scheduled_tokens and all(
+                i.op is stage
+                and not i.prefill
+                and i.progress is None
+                and i.rows == 1
+                and i.since > cutoff
+                for i in ready
+            ):
+                # Readiness exposes at most one new entry per request.
+                return ScheduleOp.PRELUDE_SUBMIT
+            return None
+
+        if first.progress is None:
+            return None
+        blockwise = self.speculative_tokens > 1
+        depth = first.depth
+        first_key = None
+        if stage is LoopOp.CODA:
+            first_key = self._coda_key(first, first.progress.draft_coda)
+        elif blockwise:
+            first_key = self._block_batch_key(first)
+        tokens = 0
+        owners = set()
+        for item in ready:
+            work = item.progress
+            if item.op is not stage or work is None or item.since <= cutoff or item.rows <= 0:
+                return None
+            if stage is LoopOp.CODA:
+                if self._coda_key(item, work.draft_coda) != first_key:
+                    return None
+            elif item.depth != depth or (blockwise and self._block_batch_key(item) != first_key):
+                return None
+            owner = item.state.request.request_id
+            if owner in owners:
+                return None
+            owners.add(owner)
+            tokens += item.rows
+        if tokens > self.max_num_scheduled_tokens:
+            return None
+
+        # Every row fits the same execution class. A single stage provides
+        # no merge target, and there is no overdue work to promote.
+        if stage is LoopOp.CODA:
+            return ScheduleOp.CODA_SUBMIT
+        if self.options.v1_enable_full_core and is_full(
+            tokens, len(ready), self.max_num_scheduled_tokens, self.max_num_seqs
+        ):
+            return ScheduleOp.SAME_DEPTH_CORE_FULL
+        return ScheduleOp.CORE_BEST_EFFORT
+
+    def _reserve_decode_preludes(self, ready, failed):
+        selected = []
+        for item in ready:
+            state = item.state
+            work = self._reserve_span(state, 1, selected, allow_preemption=False)
+            if work is None:
+                failed[item.request_id] = item
+            else:
+                selected.append((state, self._make_span(state.request, work, LoopOp.PRELUDE)))
+        return selected
+
     def _reclaim_v1_entries(self, failed):
         # A smaller legal entry can make progress under page pressure. Evict
         # only for running requests, after all non-preempting choices failed.
@@ -519,8 +614,10 @@ class LoopScheduler(SchedulerInterface):
         return [], None
 
     def _reserve_v1_batch(self, builder, op, candidate, failed):
+        if candidate.work[0].op is not self.layout.first_op:
+            return self._make_v1_spans(candidate.work)
         # Reserved CORE/CODA spans need no additional KV. Only conditional
-        # operations with new entries need an undo log.
+        # operations at the entry stage need an undo log.
         conditional = op in (
             ScheduleOp.SAME_DEPTH_CORE_FULL,
             ScheduleOp.CROSS_DEPTH_CORE_FULL,
@@ -561,8 +658,9 @@ class LoopScheduler(SchedulerInterface):
         if not actual or (changed and not builder.valid(op, candidate, actual)):
             for checkpoint, work in reversed(undo):
                 checkpoint.rollback(self.kv, work)
+                self._active_prefill_spans -= work.prefill
             return []
-        selected = [(i.state, self._make_span(i.state.request, i.progress, i.op)) for i in actual]
+        selected = self._make_v1_spans(actual)
         if actual[0].op is LoopOp.PRELUDE:
             # These contiguous chunks cannot reach CORE[0] before their
             # predecessor, so appending them preserves an immediate refill.
@@ -576,9 +674,14 @@ class LoopScheduler(SchedulerInterface):
                 else:
                     span = self._make_span(item.state.request, tail, LoopOp.PRELUDE)
                     selected.append((item.state, span))
-        elif actual[0].op is LoopOp.CODA and self.split_prefill_coda:
-            budget = self.max_num_scheduled_tokens - sum(item.rows for item in actual)
-            self._fill_coda_budget(selected, actual, budget)
+        return selected
+
+    def _make_v1_spans(self, ready):
+        stage = ready[0].op
+        selected = [(i.state, self._make_span(i.state.request, i.progress, stage)) for i in ready]
+        if stage is LoopOp.CODA and self.split_prefill_coda:
+            budget = self.max_num_scheduled_tokens - sum(item.rows for item in ready)
+            self._fill_coda_budget(selected, ready, budget)
         return selected
 
     def _ready_reserved_spans(self):
@@ -591,16 +694,18 @@ class LoopScheduler(SchedulerInterface):
             and state.spans
             and not (self.decode_pipeline and state.in_flight)
             for work in self._ready_spans(state)
-            if work is not None and work.next_op is not None
+            if work is not None
         ]
 
     def _prefill_capacity(self):
-        outstanding = sum(
-            work.count * (work.depth_limit - work.completed_depth - 1)
-            for state in self._states.values()
-            for work in state.spans.values()
-            if work.prefill
-        )
+        outstanding = 0
+        if self._active_prefill_spans:
+            outstanding = sum(
+                work.count * (work.depth_limit - work.completed_depth - 1)
+                for state in self._states.values()
+                for work in state.spans.values()
+                if work.prefill
+            )
         loops = self.layout.num_loops
         available = (self.prefill_window - outstanding) // loops
         refill = min(self.max_num_scheduled_tokens, self.prefill_window // loops)
@@ -631,6 +736,8 @@ class LoopScheduler(SchedulerInterface):
 
     def _ready_work(self, throttle_prefills, prefill_capacity, failed_entries=()):
         ready, entries = [], []
+        v1 = self._v1_ops
+        dispatch = self._dispatch_step
         for state in self._schedule_candidates(throttle_prefills, failed_entries):
             if self.decode_pipeline and state.in_flight:
                 continue
@@ -641,24 +748,27 @@ class LoopScheduler(SchedulerInterface):
                     entry = self._entry_work(state, prefill_capacity)
                     if entry is not None:
                         entries.append(entry)
-                    elif self._v1_ops:
+                        if v1:
+                            state.ready_dispatch = entry.since
+                    elif v1:
                         state.ready_dispatch = None
-                elif work.next_op is not None:
-                    if self._v1_ops:
-                        if work.ready_dispatch is None:
-                            work.ready_dispatch = self._dispatch_step
-                        ready.append(
-                            self._v1_ready(
-                                state,
-                                work,
-                                work.next_op,
-                                work.next_depth,
-                                work.count,
-                                work.prefill,
-                                work.ready_dispatch,
-                            )
+                elif v1:
+                    if work.ready_dispatch is None:
+                        work.ready_dispatch = dispatch
+                    rank = (state.request.priority, 0) if self._priority_policy else (0, 0)
+                    ready.append(
+                        _ReadyWork(
+                            state,
+                            work,
+                            work.next_op,
+                            work.next_depth,
+                            work.count,
+                            work.prefill,
+                            rank,
+                            work.ready_dispatch,
                         )
-                        continue
+                    )
+                else:
                     if not work.ready_since:
                         work.ready_since = self._schedule_step
                     ready.append(
@@ -681,15 +791,13 @@ class LoopScheduler(SchedulerInterface):
                         )
                     )
         if self._prefill_window_blocked and ready:
-            if self._v1_ops:
+            if v1:
                 for entry in entries:
                     if entry.prefill:
                         entry.state.ready_dispatch = None
             entries = [entry for entry in entries if not entry.prefill]
         ready.extend(entries)
-        if self._v1_ops:
-            for entry in entries:
-                entry.state.ready_dispatch = entry.since
+        if v1:
             return ready
         # FCFS is request arrival order, including across stages and CORE depths.
         ready.sort(
@@ -701,13 +809,9 @@ class LoopScheduler(SchedulerInterface):
         )
         return ready
 
-    def _v1_ready(self, state, work, op, depth, rows, prefill, since):
-        priority = state.request.priority if self._priority_policy else 0
-        return _ReadyWork(state, work, op, depth, rows, prefill, (priority, 0), since)
-
     def _entry_work(self, state, prefill_capacity):
         request = state.request
-        last = next(reversed(state.spans.values()), None)
+        last = next(reversed(state.spans.values())) if state.spans else None
         start = request.num_computed_tokens if last is None else last.start + last.count
         prefill = start < request.num_prompt_tokens or not state.known_to_worker
         available = request.num_tokens - start
@@ -718,7 +822,9 @@ class LoopScheduler(SchedulerInterface):
             and start >= request.num_tokens
             and self._lookahead_token(state) is not None
         )
-        if not prefill and (self._pending_coda(state) is not None or pipeline_entry):
+        # Readiness has already qualified a decode with a live span as a
+        # one-token lookahead. A prompt extension always has prefill set.
+        if not prefill and last is not None:
             available = 1
         rows = min(available, self.max_num_scheduled_tokens)
         if prefill:
@@ -727,7 +833,8 @@ class LoopScheduler(SchedulerInterface):
             return None
         if self._v1_ops:
             since = self._dispatch_step if state.ready_dispatch is None else state.ready_dispatch
-            return self._v1_ready(state, None, self.layout.first_op, 0, rows, prefill, since)
+            rank = (request.priority, 0) if self._priority_policy else (0, 0)
+            return _ReadyWork(state, None, self.layout.first_op, 0, rows, prefill, rank, since)
         if not state.entry_ready_since:
             state.entry_ready_since = self._schedule_step
         op = self.layout.first_op
@@ -818,12 +925,11 @@ class LoopScheduler(SchedulerInterface):
         return item.rows, item.depth + 1 == work.depth_limit
 
     def _coda_key(self, item, draft):
-        # CORE and CODA block keys both carry their query width. The
-        # successor's sampler can differ even for single-token speculation.
-        block = self._block_batch_key(item)
+        # The successor's sampler can differ even for single-token speculation.
+        work = item.progress
         return (
             None if self._unified_coda else item.depth,
-            None if block is None else block[0],
+            item.rows if work is not None and work.block is not None else None,
             draft,
         )
 
@@ -1115,21 +1221,22 @@ class LoopScheduler(SchedulerInterface):
     def _schedule_candidates(self, throttle_prefills, failed_entries=()):
         if self._pause_state == PauseState.PAUSED_ALL:
             return
-        running, waiting = [], []
+        num_running = 0
+        waiting = []
         for state in self._states.values():
-            if state.request.status == RequestStatus.RUNNING:
-                running.append(state)
+            status = state.request.status
+            if status == RequestStatus.RUNNING:
+                num_running += 1
+                yield state
             elif (
-                state.request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
                 and state.request.request_id not in failed_entries
             ):
                 waiting.append(state)
 
-        # A running request can preempt a later candidate while extending its KV.
-        for state in running:
-            if state.request.status == RequestStatus.RUNNING:
-                yield state
-        num_running = sum(state.request.status == RequestStatus.RUNNING for state in running)
+        # Candidates are collected before any KV reservation or preemption.
+        if not waiting:
+            return
         available = max(0, self.max_num_active_seqs - num_running)
         if self._pause_state == PauseState.PAUSED_NEW or (throttle_prefills and num_running):
             available = 0
@@ -1161,21 +1268,39 @@ class LoopScheduler(SchedulerInterface):
         return last.start + last.count < state.request.num_prompt_tokens
 
     def _ready_spans(self, state):
-        if not state.spans:
-            yield None
-            return
-        active = tuple(state.spans.values())
+        spans = state.spans
+        if not spans:
+            return (None,)
+        if len(spans) == 1:
+            active = spans.values()
+            work = next(iter(active))
+            entry = (
+                (
+                    self._mixed_prefill_core
+                    and work.prefill
+                    and self.layout.num_loops > 1
+                    and work.start + work.count < state.request.num_prompt_tokens
+                )
+                or (self.decode_pipeline and self._lookahead_token(state) is not None)
+                or (work.next_op is None and self._pending_coda(state) is not None)
+            )
+            if work.next_op is not None and work.awaiting_coda_at is None:
+                return (None, work) if entry else active
+            return (None,) if entry else ()
+        return self._ready_pipelined_spans(state)
+
+    def _ready_pipelined_spans(self, state):
         if self._mixed_prefill_core and self._prefill_window_open(state):
             yield None
-        elif self.decode_pipeline and len(active) == 1 and self._lookahead_token(state) is not None:
-            yield None
-        elif self._pending_coda(state) is not None:
-            yield None
         previous = None
-        for work in active:
-            if work.awaiting_coda_at is None and (
-                previous is None
-                or (work.next_op is LoopOp.CORE and previous.completed_depth >= work.next_depth)
+        for work in state.spans.values():
+            if (
+                work.next_op is not None
+                and work.awaiting_coda_at is None
+                and (
+                    previous is None
+                    or (work.next_op is LoopOp.CORE and previous.completed_depth >= work.next_depth)
+                )
             ):
                 yield work
             previous = work
@@ -1243,6 +1368,7 @@ class LoopScheduler(SchedulerInterface):
             ready_dispatch=None,
         )
         state.spans[tail.start] = tail
+        self._active_prefill_spans += 1
         work.count = count
         work.produces_token = False
         return replace(
@@ -1323,13 +1449,15 @@ class LoopScheduler(SchedulerInterface):
         kv = self.kv
         start = request.num_computed_tokens
         hit_blocks, hit_count = kv.empty_kv_cache_blocks, 0
+        pending = None
         if state.spans:
             last = next(reversed(state.spans.values()))
             start = last.start + last.count
+            if last.next_op is None:
+                pending = self._pending_coda(state)
         elif not state.known_to_worker and start == 0:
             hit_blocks, hit_count, _ = kv.get_computed_blocks(request)
         start += hit_count
-        pending = self._pending_coda(state)
         work = self._entry_progress(state, budget, start, pending)
         if work is None:
             return None
@@ -1391,11 +1519,12 @@ class LoopScheduler(SchedulerInterface):
                 )
             state.newly_allocated = new_blocks
         state.spans[start] = work
+        self._active_prefill_spans += work.prefill
         state.ready_dispatch = None
         state.next_chunk_id += 1
         state.entry_ready_since = 0
         state.entry_skips = 0
-        return state.spans[start]
+        return work
 
     @staticmethod
     def _can_sample_block(request):
@@ -1446,23 +1575,12 @@ class LoopScheduler(SchedulerInterface):
             self._finished.add(request.request_id)
         state.known_to_worker = False
         state.ready_dispatch = None
+        self._active_prefill_spans -= sum(work.prefill for work in state.spans.values())
         state.spans.clear()
         state.next_chunk_id = 0
         request.num_computed_tokens = 0
         request.status = RequestStatus.PREEMPTED
         request.num_preemptions += 1
-
-    @staticmethod
-    def _append_cached_request(
-        cached: CachedRequestData, state: _RequestState, position: int | None
-    ) -> None:
-        request = state.request
-        cached.req_ids.append(request.request_id)
-        cached.new_block_ids.append(state.newly_allocated)
-        cached.num_computed_tokens.append(
-            request.num_computed_tokens if position is None else position
-        )
-        cached.num_output_tokens.append(request.num_output_tokens)
 
     def _on_submit(self, state, work, op, span) -> bool:
         work.next_op = None
@@ -1563,6 +1681,7 @@ class LoopScheduler(SchedulerInterface):
                 request.num_computed_tokens = span.token_end
             if work.prefill:
                 self.kv.cache_blocks(request, min(span.token_end, request.num_prompt_tokens))
+                self._active_prefill_spans -= 1
             del state.spans[span.token_start]
             if work.produces_token:
                 tokens = token_rows.get(span.request_id, [])
@@ -1656,6 +1775,8 @@ class LoopScheduler(SchedulerInterface):
             return
         self.kv.free(request)
         self._states.pop(request.request_id)
+        if state.spans:
+            self._active_prefill_spans -= sum(work.prefill for work in state.spans.values())
         if state.known_to_worker:
             self._finished.add(request.request_id)
         if self._include_finished_set:
@@ -1739,4 +1860,5 @@ class LoopScheduler(SchedulerInterface):
         for state in self._states.values():
             self.kv.free(state.request)
         self._states.clear()
+        self._active_prefill_spans = 0
         self._in_flight.clear()
