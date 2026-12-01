@@ -99,8 +99,9 @@ def test_config_validation(key, value):
 @pytest.mark.parametrize(
     ("flags", "policy", "aging"),
     [
-        ([], "v1", 4),
-        (["--rlt-scheduler-policy", "legacy"], "legacy", 4),
+        ([], "v1", 16),
+        (["--rlt-scheduler-policy", "legacy"], "legacy", 16),
+        (["--rlt-v1-aging-steps", "4"], "v1", 4),
         (["--rlt-scheduler-policy", "v1", "--rlt-v1-aging-steps", "3"], "v1", 3),
     ],
 )
@@ -434,7 +435,8 @@ def test_block_prefill_fallback_order(
 
 
 @pytest.mark.parametrize(
-    ("spec_tokens", "prefill", "age"), [(4, False, 15), (4, True, 4), (1, False, 4), (1, True, 4)]
+    ("spec_tokens", "prefill", "age"),
+    [(4, False, 27), (4, True, 16), (1, False, 16), (1, True, 16)],
 )
 def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens, prefill, age):
     s = make_v1(speculate=True, additional_config={"rlt_speculative_tokens": spec_tokens})
@@ -449,15 +451,18 @@ def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens
     assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"waiting": work.count}
 
 
-def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
+def test_staggered_spec4_c16_verification_at_both_aging_thresholds(make_v1):
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-    def replay(policy):
+    def replay(policy, aging=None):
+        options = {"rlt_scheduler_policy": policy, "rlt_speculative_tokens": 4}
+        if aging is not None:
+            options["rlt_v1_aging_steps"] = aging
         scheduler = make_v1(
             tokens=1024,
             speculate=True,
             async_scheduling=True,
-            additional_config={"rlt_scheduler_policy": policy, "rlt_speculative_tokens": 4},
+            additional_config=options,
         )
         scheduler.max_model_len = 256
         scheduler.kv = KVCacheManager(
@@ -473,7 +478,7 @@ def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
             req.arrival_time = float(index)
         waves = (requests[:6], requests[6:11], requests[11:])
         pending = deque()
-        forwards, verify_batches = 0, set()
+        forwards, verify_batches = 0, []
         for tick in range(2048):
             if tick < len(waves):
                 for req in waves[tick]:
@@ -483,7 +488,9 @@ def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
                 pending.append(plan)
                 forwards += bool(plan.spans)
                 if plan.op is CODA and plan.spans[0].verifies_block:
-                    verify_batches.add((plan.spans[0].token_count, len(plan.spans)))
+                    verify_batches.append(
+                        (plan.spans[0].token_count, tuple(span.request_id for span in plan.spans))
+                    )
             if pending and (len(pending) == 2 or not scheduler.has_requests()):
                 complete(scheduler, pending.popleft())
             if not pending and not scheduler.has_requests():
@@ -493,9 +500,18 @@ def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
         return forwards, verify_batches
 
     legacy, _ = replay("legacy")
-    policy_a, verified = replay("v1")
-    assert policy_a < legacy
-    assert verified == {(width, 16) for width in (5, 4, 3, 2)}
+    # At four dispatches, the last arrivals age in time to join the first cohort.
+    aging4, verified = replay("v1", 4)
+    assert aging4 < legacy
+    assert {(width, len(group)) for width, group in verified} == {
+        (width, 16) for width in (5, 4, 3, 2)
+    }
+
+    default = replay("v1")
+    assert default == replay("v1", 16)
+    assert {(width, req_id) for width, group in default[1] for req_id in group} == {
+        (width, str(index)) for width in (5, 4, 3, 2) for index in range(16)
+    }
 
 
 @pytest.mark.parametrize(
