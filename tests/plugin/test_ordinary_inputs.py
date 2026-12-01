@@ -1,8 +1,14 @@
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
+
+from tests.plugin.test_loop_scheduler import complete, request
+from vllm_rlt.core.loop import LoopOp
+
+pytest_plugins = ("tests.plugin.test_loop_scheduler",)
 
 
 @pytest.fixture
@@ -62,6 +68,136 @@ def _ordinary_state(slots=(3, 1), counts=(1, 1), *, prefill=False, req_ids=("a",
         prefill_runs_as_decode_np=None,
         max_seq_len_np=None,
     )
+
+
+@pytest.fixture
+def ordinary_runner(monkeypatch, ordinary_inputs):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.models.inkling2.model import LoopInklingModelState
+    from vllm_rlt.worker import input_batch
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    runner = object.__new__(LoopModelRunner)
+    runner._ordinary_inputs, _, states = ordinary_inputs
+    runner.req_states = states
+    states.req_id_to_index = {"a": 0, "b": 1}
+    states.prefill_len.np = states.prefill_len.gpu.numpy()
+    states.num_computed_prefill_tokens = np.zeros_like(states.num_computed_tokens_np)
+    runner.model = SimpleNamespace(rlt_loop_ops=True)
+    runner.model_state = object.__new__(LoopInklingModelState)
+    runner.model_config = SimpleNamespace(rswa_window=None)
+    runner.parallel_config = SimpleNamespace(world_size=1)
+    runner._loop_states, runner._draft_states = {}, {}
+    runner._prepared_batch = runner._loop_graphs = runner._loop_completion = None
+    runner.speculator = runner.pcp_manager = runner.ubatch_runner = runner.fast_prefill = None
+    runner._decode_pipeline = runner._prefill_pipeline = runner._packed_prefill = False
+    runner._merge_decode_core = runner._merge_prefill_core = runner._decode_state_slots = False
+    runner._mixed_core = runner._coda_tail_moe = runner._trace_steps = runner.use_pp = False
+    runner.dcp_size = runner.decode_query_len = 1
+    runner._early_uva_release = True
+    pages = {}
+    runner.block_tables = SimpleNamespace(
+        append_block_ids=lambda slot, blocks, *, overwrite: pages[slot].extend(blocks[0])
+    )
+    monkeypatch.setattr(input_batch, "_prepare_rows", MagicMock())
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "prepare_attn",
+        lambda self, batch: (
+            tuple(tuple(pages[i]) for i in batch.idx_mapping_np),
+            batch.idx_mapping,
+        ),
+    )
+    monkeypatch.setattr(
+        DefaultModelState, "prepare_attn", lambda self, batch, mode, tables, *args: {"kv": tables}
+    )
+
+    def submit(output):
+        # Observe invalidation before MRv2 updates any slots or checks the new row geometry.
+        incoming = runner._prepared_batch
+        for new in output.scheduled_new_reqs:
+            slot = states.req_id_to_index[new.req_id]
+            states.num_computed_tokens_np[slot] = new.num_computed_tokens
+            states.prefill_len.np[slot] = len(new.prefill_token_ids)
+            pages[slot] = list(new.block_ids[0])
+        runner.update_requests(output)
+        state, _ = runner.gather_batch_req_state(output, False)
+        mode = CUDAGraphMode.NONE if state.has_prefill else CUDAGraphMode.FULL
+        desc = BatchExecutionDescriptor(mode, state.num_tokens, len(state.req_ids))
+        inputs = runner.prepare_inputs(output, state, desc, 0)
+        tables, slots = runner.prepare_attn(inputs)
+        runner.model_state.prepare_attn(inputs, mode, tables, slots, (), None)
+        return incoming, runner._prepared_batch
+
+    # Stop at input preparation so sampling cannot mask a missing scheduler invalidation.
+    runner._submit_forward = submit
+    return runner
+
+
+def test_ordinary_decode_prepared_batch_tracks_kv_and_membership(
+    scheduler_factory, ordinary_runner
+):
+    scheduler = scheduler_factory()
+    scheduler.add_request(request("a", prompt=[1, 2], max_tokens=8))
+
+    def run_until(op):
+        for _ in range(scheduler.layout.num_loops + 2):
+            output = scheduler.schedule()
+            incoming, prepared = ordinary_runner.execute_model(output)
+            complete(scheduler, output)
+            if output.op is op:
+                return output, incoming, prepared
+        pytest.fail(f"scheduler did not reach {op}")
+
+    run_until(LoopOp.PRELUDE)  # Admit the prompt.
+    prelude, _, first = run_until(LoopOp.PRELUDE)
+    first_metadata = first.metadata
+    core, incoming, reused = run_until(LoopOp.CORE)
+    assert (
+        prelude.scheduled_cached_reqs.new_block_ids
+        == core.scheduled_cached_reqs.new_block_ids
+        == [None]
+    )
+    assert incoming is reused is first
+    assert reused.metadata is first_metadata
+    assert first.inputs.num_computed_tokens_np.tolist() == [2]
+    (original_page,) = scheduler.kv.get_block_ids("a")[0]
+    assert first.metadata == {"kv": ((original_page,),)}
+
+    # A new position on the same page rebuilds live inputs, retaining the immutable slot pack.
+    within_page, incoming, advanced = run_until(LoopOp.PRELUDE)
+    assert within_page.scheduled_cached_reqs.new_block_ids == [None]
+    assert incoming is first and advanced is not first
+    assert advanced.metadata is not first_metadata
+    assert advanced.inputs.num_computed_tokens_np.tolist() == [3]
+    assert advanced.inputs.idx_mapping.data_ptr() == first.inputs.idx_mapping.data_ptr()
+
+    packed = advanced.packed_state = MagicMock()
+    boundary, incoming, grown = run_until(LoopOp.PRELUDE)
+    new_page = scheduler.kv.get_block_ids("a")[0][1]
+    assert boundary.scheduled_cached_reqs.new_block_ids == [([new_page],)]
+    assert incoming is None and grown is not advanced
+    packed.unpack.assert_called_once_with()
+    assert grown.metadata == {"kv": ((original_page, new_page),)}
+    assert grown.inputs.idx_mapping.data_ptr() == advanced.inputs.idx_mapping.data_ptr()
+    assert grown.inputs.num_computed_tokens_np.tolist() == [4]
+
+    run_until(LoopOp.CODA)
+    scheduler.add_request(request("b", prompt=[1], max_tokens=1))
+    joined, incoming, pair = run_until(LoopOp.PRELUDE)
+    assert [new.req_id for new in joined.scheduled_new_reqs] == ["b"]
+    assert joined.scheduled_cached_reqs.new_block_ids == [None]
+    assert incoming is None and set(pair.inputs.req_ids) == {"a", "b"}
+
+    finished, incoming, survivor = run_until(LoopOp.PRELUDE)
+    assert finished.finished_req_ids == {"b"}
+    assert finished.scheduled_cached_reqs.new_block_ids == [None]
+    assert incoming is None and survivor.inputs.req_ids == ["a"]
+    assert survivor.metadata == grown.metadata
 
 
 def test_ordinary_decode_pack_survives_replacement_with_an_in_flight_reader(
