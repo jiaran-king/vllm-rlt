@@ -1496,3 +1496,135 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     assert shared.block_table is next_group.block_table_tensor
     assert separate.seq_idx is not shared.seq_idx
     assert second.build(0, next_group).seq_idx is not shared.seq_idx
+
+
+def _ordinary_tau_fixture(monkeypatch):
+    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
+    from vllm_rlt.worker import cuda_graph
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    mode = cuda_graph.CUDAGraphMode
+    context = SimpleNamespace(
+        attn_metadata={}, is_padding=None, cudagraph_runtime_mode=mode.NONE, batch_descriptor=None
+    )
+    monkeypatch.setattr(cuda_graph, "get_forward_context", lambda: context)
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+
+    class Wrapper:
+        def __init__(self, function, config, graph_mode, *args):
+            self.function = function
+            self.captured = False
+
+        def __call__(self, *args):
+            if not self.captured:
+                self.output = self.function(*args)
+                self.captured = context.cudagraph_runtime_mode is not mode.NONE
+            return self.output
+
+    monkeypatch.setattr(cuda_graph, "CUDAGraphWrapper", Wrapper)
+    monkeypatch.setattr(cuda_graph, "BreakableCUDAGraphWrapper", Wrapper)
+    graphs = object.__new__(cuda_graph.LoopCudaGraphs)
+    graphs.config = None
+    graphs.mode = mode.FULL_AND_PIECEWISE
+    graphs.sizes = {1, 2}
+    graphs.entries = {}
+    graphs.warming_up = True
+    graphs.capture_stream = stream
+    graphs._capture_stacks = {}
+    metadata = SimpleNamespace(reject=False)
+    metadata.stage = lambda value: None if metadata.reject else value
+    graphs._capture_metadata = graphs._capture_piecewise = metadata
+    position_buffer = torch.arange(2)
+    graphs._capture_inputs = SimpleNamespace(positions=position_buffer)
+
+    calls = []
+
+    def log_scaling(positions):
+        calls.append(positions.tolist())
+        return positions.to(torch.float32) + 1
+
+    adapter = SimpleNamespace(
+        model=SimpleNamespace(block_size=1, _log_scaling_tau=log_scaling),
+        _coda_mlp_padding=lambda step, positions: None,
+        _run_layers=lambda *args: (0, args[-3]),
+    )
+    execute = LoopInklingForConditionalGeneration._execute_layers
+
+    def run(positions, *, scale=True, prefill=False, graph=graphs):
+        span = LoopSpan("row", 0, positions.numel(), 0, prefill=prefill)
+        step = LoopExecution(LoopOp.CODA, (span,), {}, {}, graph)
+        step.ordered = (span,)
+        step.uniform_decode = not prefill
+        return execute(
+            adapter,
+            step,
+            range(1),
+            0,
+            position_buffer,
+            0,
+            None,
+            None,
+            1,
+            0,
+            positions,
+            scale,
+            (),
+        )[1]
+
+    return graphs, context, position_buffer, calls, run
+
+
+def test_full_tau_captures_without_staging_and_falls_back_once(monkeypatch):
+    pytest.importorskip("vllm")
+    graphs, _, positions, calls, run = _ordinary_tau_fixture(monkeypatch)
+    assert run(positions[:1]).tolist() == [1.0]
+    assert calls == [[0], [0]]
+    ((key, entry),) = graphs.entries.items()
+    assert key[1][-1] is True and key[2] == 1
+    assert entry.borrowed_positions and entry.inputs[4] is None
+    graphs.warming_up = False
+    positions[0] = 9
+    run(positions[:1])
+    assert calls == [[0], [0]]
+    assert run(positions[:1], scale=False) is None
+    assert len(calls) == 2
+    assert run(positions[:1].clone()).tolist() == [10.0]
+    assert calls[-1] == [9] and len(calls) == 3
+    graphs._capture_metadata.reject = True
+    assert run(positions[:1]).tolist() == [10.0]
+    assert calls[-1] == [9] and len(calls) == 4
+    graphs._capture_metadata.reject = False
+    assert run(positions).tolist() == [10.0, 2.0]
+    assert calls[-1] == [9, 1] and len(calls) == 5
+
+
+def test_identity_graph_does_not_match_scaled_and_piecewise_still_stages_tau(monkeypatch):
+    pytest.importorskip("vllm")
+    graphs, _, positions, calls, run = _ordinary_tau_fixture(monkeypatch)
+    assert run(positions[:1], scale=False) is None
+    graphs.warming_up = False
+    assert run(positions[:1]).tolist() == [1.0]
+    assert calls == [[0]]
+    graphs.warming_up = True
+    assert run(positions, prefill=True).tolist() == [1.0, 2.0]
+    assert calls == [[0], [0, 1]]
+    entry = tuple(graphs.entries.values())[-1]
+    assert entry.inputs[4].tolist() == [1.0, 2.0]
+    assert run(positions, graph=None).tolist() == [1.0, 2.0]
+    assert calls == [[0], [0, 1], [0, 1]]
+
+
+def test_full_tau_uses_staged_positions_when_capture_cannot_borrow(monkeypatch):
+    pytest.importorskip("vllm")
+    graphs, _, positions, calls, run = _ordinary_tau_fixture(monkeypatch)
+    graphs._capture_inputs = None
+    assert run(positions).tolist() == [1.0, 2.0]
+    (entry,) = graphs.entries.values()
+    assert not entry.borrowed_positions
+    assert entry.inputs[3].data_ptr() != positions.data_ptr()
+    graphs.warming_up = False
+    run(torch.tensor([7, 9]))
+    assert calls == [[0, 1], [0, 1]]
+    assert entry.inputs[3].tolist() == [7, 9]

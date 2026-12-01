@@ -494,8 +494,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             and floor & (floor - 1) == 0
             and step.context_limit <= floor
         )
-        tau = None if identity_scale else model._log_scaling_tau(positions)
+        scale_tau = floor is not None and not identity_scale
         if step.compact_core:
+            tau = model._log_scaling_tau(positions) if scale_tau else None
             return execute_compact_core(self, step, positions, tau)
         if (
             step.op is LoopOp.CORE
@@ -503,6 +504,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             and not step.merged_block_l1
             and len({(span.depth, span.last_core, span.propose_draft) for span in step.ordered}) > 1
         ):
+            tau = model._log_scaling_tau(positions) if scale_tau else None
             return execute_mixed_core(self, step, positions, tau)
         plan = [(False, False)] * 2
         workspace = model.allreduce_workspace
@@ -528,7 +530,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 core.start,
                 0,
                 positions,
-                tau,
+                scale_tau,
                 plan,
             )
             if step.graph_stack is not None:
@@ -563,7 +565,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                     len(model.layers),
                     0,
                     positions,
-                    tau,
+                    scale_tau,
                     plan,
                 )
                 return inputs[0]
@@ -603,7 +605,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 core.stop if handoff_to_coda else core.start,
                 0 if handoff_to_coda else depth + 1,
                 positions,
-                tau,
+                scale_tau,
                 plan,
             )
             if step.graph_stack is not None:
@@ -943,12 +945,21 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         next_layer,
         next_depth,
         positions,
-        tau,
+        scale_tau,
         plan,
     ):
         coda_padding = self._coda_mlp_padding(step, positions)
 
+        graphs = step.graphs
+        mode = graphs.mode_for(step) if graphs is not None else CUDAGraphMode.NONE
+        # FULL replay can compute tau from the graph's position input. Its
+        # variant still separates that body from the unscaled None branch.
+        full_tau = scale_tau and mode is CUDAGraphMode.FULL
+        tau = self.model._log_scaling_tau(positions) if scale_tau and not full_tau else None
+
         def compute(stack, inputs, bank, positions, tau, coda_padding):
+            if full_tau:
+                tau = self.model._log_scaling_tau(positions)
             _, output = self._run_layers(
                 layers,
                 depth,
@@ -965,7 +976,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             )
             return output
 
-        if step.graphs is None:
+        if graphs is None:
             return self._run_layers(
                 layers,
                 depth,
@@ -989,9 +1000,10 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             next_layer,
             next_depth,
             tuple(plan),
+            full_tau,
         )
         completed = blocks + sum(i % self.model.block_size == 0 for i in layers)
-        output = step.graphs.run(
+        output = graphs.run(
             variant,
             step,
             compute,
@@ -1001,6 +1013,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             positions,
             tau,
             coda_padding,
+            mode=mode,
             stack_input_blocks=blocks + 1,
             stack_output_blocks=0 if step.op is LoopOp.CODA else completed + 1,
         )

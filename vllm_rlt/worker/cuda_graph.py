@@ -693,24 +693,27 @@ class LoopCudaGraphs:
             self._capture_piecewise = None
             self._capture_inputs = None
 
-    def run(self, variant, step, function, *inputs, stack_input_blocks, stack_output_blocks):
-        context = get_forward_context()
-        metadata = context.attn_metadata
-        prepared = step.prepared_batch
+    def mode_for(self, step):
         uniform_decode = step.uniform_decode
         if uniform_decode is None:
             uniform_decode = all(
                 not span.prefill and span.token_count == 1 for span in step.ordered
             )
+        if uniform_decode:
+            return self.mode.decode_mode()
+        mode = self.mode.mixed_mode()
+        # Inkling's full prefill attention chooses its plan with host sequence lengths.
+        return CUDAGraphMode.NONE if mode is CUDAGraphMode.FULL else mode
+
+    def run(self, variant, step, function, *inputs, mode, stack_input_blocks, stack_output_blocks):
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        prepared = step.prepared_batch
         tokens = step.padded_tokens or (
             prepared.inputs.num_tokens
             if prepared is not None
             else sum(span.token_count for span in step.ordered)
         )
-        mode = self.mode.decode_mode() if uniform_decode else self.mode.mixed_mode()
-        if mode is CUDAGraphMode.FULL and not uniform_decode:
-            # Inkling's full prefill attention chooses its plan with host sequence lengths.
-            mode = CUDAGraphMode.NONE
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return function(*inputs)
 
