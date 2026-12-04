@@ -155,14 +155,16 @@ python -m benchmarks.ouro.freeze_sharegpt ShareGPT_V3_unfiltered_cleaned_split.j
 
 python -m benchmarks.ouro.serving http://127.0.0.1:8000 "$checkpoint" "$results/A" \
   --model "$model_name" --corpus /path/to/sharegpt-ouro-256.json
-# Run the same command against RLT with "$results/B".
+# Run this after replacing A′ with the RLT service.
 python -m benchmarks.ouro.serving http://127.0.0.1:8000 "$checkpoint" "$results/C" \
-  --model "$model_name" --corpus /path/to/sharegpt-ouro-256.json --decode-budgets 2 3 4 4
+  --model "$model_name" --corpus /path/to/sharegpt-ouro-256.json --decode-budgets 2 3 4 4 \
+  --pair-fixed-output "$results/B"
 python -m benchmarks.ouro.compare "$results/A" "$results/B" "$results/C" "$results/comparison.json"
 ```
 
 The timing client refills each occupied concurrency slot when its stream
-ends, warms up one request per slot and records three repetitions.
+ends, warms up one request per slot and records three repetitions. It
+alternates the B/C arm order by workload.
 It measures TTFT up to the first streamed token and TPOT from the first
 to the last token divided by the number of token intervals. It retains
 all token IDs, arrival timestamps and stop reasons. The comparison tests
@@ -171,7 +173,8 @@ must exceed the throughput of each fixed arm. [Performance protocol](../performa
 
 For a separate traced C replay, start the same RLT service with
 `--rlt-trace-steps` and capture its output in a log. Repeat C's client
-command with a fresh output directory and `--repetitions 1`.
+command with a fresh output directory and `--repetitions 1`, omitting
+`--pair-fixed-output`.
 `benchmarks.ouro.trace` reads the engine log and the traced receipts to
 report observed first-token and decode depths. Keep the traced run
 outside the timing comparison.

@@ -232,25 +232,39 @@ def main():
     parser.add_argument("--served-model", default=SERVED_MODEL)
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--decode-budgets", nargs="+", type=int, choices=range(1, 5))
+    parser.add_argument(
+        "--pair-fixed-output",
+        type=Path,
+        help="Also measure fixed depth and alternate arm order by workload",
+    )
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("--repetitions must be positive")
+    arms = [(args.output, args.decode_budgets or [None])]
+    if args.pair_fixed_output is not None:
+        if not args.decode_budgets or args.pair_fixed_output.resolve() == args.output.resolve():
+            parser.error("--pair-fixed-output requires decode budgets and a separate directory")
+        arms.insert(0, (args.pair_fixed_output, [None]))
     corpus = json.loads(args.corpus.read_text())
     vocab_size = json.loads((args.checkpoint / "config.json").read_text())["vocab_size"]
-    pattern = args.decode_budgets or [None]
-    args.output.mkdir(parents=True, exist_ok=True)
-    for workload in WORKLOADS:
+    for directory, _ in arms:
+        directory.mkdir(parents=True, exist_ok=True)
+    for index, workload in enumerate(WORKLOADS):
         if args.workload and workload.key not in args.workload:
             continue
         inputs = prompts(workload, args.model, corpus, vocab_size)
-        budgets = [pattern[i % len(pattern)] for i in range(workload.requests)]
-        receipt = asyncio.run(
-            measure(args.endpoint, workload, inputs, budgets, args.repetitions, args.served_model)
-        )
-        with (args.output / f"{workload.key}.json").open("x") as stream:
-            json.dump(receipt, stream)
-            stream.write("\n")
-        print(workload.key, receipt["median"], flush=True)
+        order = reversed(arms) if index % 2 else arms
+        for directory, pattern in order:
+            budgets = [pattern[i % len(pattern)] for i in range(workload.requests)]
+            receipt = asyncio.run(
+                measure(
+                    args.endpoint, workload, inputs, budgets, args.repetitions, args.served_model
+                )
+            )
+            with (directory / f"{workload.key}.json").open("x") as stream:
+                json.dump(receipt, stream)
+                stream.write("\n")
+            print(directory.name, workload.key, receipt["median"], flush=True)
 
 
 if __name__ == "__main__":
