@@ -74,6 +74,21 @@ def top_logprobs(response):
     return response["choices"][0]["logprobs"]["top_logprobs"]
 
 
+def short_batch_trajectories(endpoint):
+    _, cases = diagnostic_prompts()["short"]
+    native = []
+    for width in (2, 3, 4, 8):
+        # Use the same prompt with cold and warm pages at each request width.
+        for _ in range(2):
+            native.extend(
+                tokens(response)
+                for response in gather_completions(
+                    endpoint, cases * width, width, cache_salt=f"short-width-{width}"
+                )
+            )
+    return native
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("endpoint")
@@ -106,6 +121,7 @@ def main():
         ]
         for size in (2, 3, 4)
     ]
+    receipts["short_batch"] = short_batch_trajectories(args.endpoint)
     args.output.write_text(json.dumps(receipts, indent=2) + "\n")
 
 
