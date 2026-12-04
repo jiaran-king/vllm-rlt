@@ -114,7 +114,8 @@ Ouro can accept a fixed `rlt_target_loops` or the learned-exit options
 same checkpoint, task protocol, and generation limits when comparing
 depth and accuracy. Inspect committed depth rather than inferring it
 from the configured cap. [Ouro evaluation recipe](accuracy.md) ·
-[Ouro KV backfill](kv-cache.md#ouro-early-exit)
+[Ouro KV backfill](kv-cache.md#ouro-early-exit) ·
+[Ouro CUDA recipe for both sizes and Thinking variants](recipes/ouro-cuda.md)
 
 ## Choosing a Runtime Configuration
 
