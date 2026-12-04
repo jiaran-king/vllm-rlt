@@ -18,21 +18,26 @@ def read_commits(lines):
     return events
 
 
-def committed_depths(events, request_id, prompt_length, output_length, decode_budget):
+def output_depths(events, request_id, prompt_length, output_length):
     trace = events[request_id]
     if [position for position, _ in trace] != list(
         range(prompt_length, prompt_length + output_length)
     ):
         raise ValueError(f"Incomplete loop trace for {request_id}")
-    depths = [depth for _, depth in trace]
+    return [depth for _, depth in trace]
+
+
+def committed_depths(events, request_id, prompt_length, output_length, decode_budget):
+    depths = output_depths(events, request_id, prompt_length, output_length)
     expected = [4] + [decode_budget or 4] * (output_length - 1)
     if output_length and depths != expected:
         raise ValueError(f"Unexpected loop depths for {request_id}")
     return depths
 
 
-def summarize(wave, events):
+def summarize(wave, events, *, per_token=False):
     first_depths, decode_depths = Counter(), Counter()
+    requests = []
     for row in wave["requests"]:
         depths = committed_depths(
             events,
@@ -43,8 +48,18 @@ def summarize(wave, events):
         )
         first_depths.update(depths[:1])
         decode_depths.update(depths[1:])
+        if per_token:
+            requests.append(
+                {
+                    "request_id": row["request_id"],
+                    "prompt_tokens": row["prompt_tokens"],
+                    "decode_budget": row["decode_budget"],
+                    "output_token_ids": row["output_token_ids"],
+                    "exit_depths": depths,
+                }
+            )
     decode_tokens = decode_depths.total()
-    return {
+    result = {
         "output_tokens": first_depths.total() + decode_tokens,
         "first_token_depths": dict(first_depths),
         "decode_depths": dict(decode_depths),
@@ -54,22 +69,23 @@ def summarize(wave, events):
             else None
         ),
     }
+    if per_token:
+        result["requests"] = requests
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step_log", type=Path)
     parser.add_argument("receipts", type=Path)
+    parser.add_argument("--per-token", action="store_true")
     args = parser.parse_args()
     with args.step_log.open() as log:
         events = read_commits(log)
     for path in sorted(args.receipts.glob("W*.json")):
         receipt = json.loads(path.read_text())
-        print(
-            json.dumps(
-                {"workload": receipt["workload"], **summarize(receipt["repetitions"][0], events)}
-            )
-        )
+        trace = summarize(receipt["repetitions"][0], events, per_token=args.per_token)
+        print(json.dumps({"workload": receipt["workload"], **trace}))
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from benchmarks.gsm8k import (
     write_json,
 )
 from benchmarks.ouro.alignment import complete, tokens
-from benchmarks.ouro.trace import committed_depths, read_commits
+from benchmarks.ouro.trace import committed_depths, output_depths, read_commits
 
 
 def prepare(args):
@@ -57,6 +57,14 @@ def generate(args):
     protocol = json.loads(args.protocol.read_text())
     work = protocol["records"]
     pattern = args.decode_budgets or [None]
+    gate = {}
+    if args.exit_threshold is not None:
+        gate = {
+            "rlt_exit_threshold": args.exit_threshold,
+            "rlt_min_loops": args.min_loops,
+            "rlt_max_loops": args.max_loops,
+        }
+    options = {"vllm_xargs": gate} if gate else {}
     with args.step_log.open() as log, ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         log.seek(0, 2)
 
@@ -71,6 +79,7 @@ def generate(args):
                 ignore_eos=False,
                 include_stop_str_in_output=True,
                 stop=row["generation_kwargs"]["until"],
+                **options,
             )
             return {
                 "id": row["id"],
@@ -83,13 +92,22 @@ def generate(args):
         rows = list(pool.map(send, range(len(work)), work))
         events = read_commits(log)
     for supplied, observed in zip(work, rows, strict=True):
-        observed["exit_depths"] = committed_depths(
+        trace = (
             events,
             observed["request_id"],
             len(supplied["prompt_ids"]),
             len(observed["token_ids"]),
-            observed["decode_budget"],
         )
+        if gate:
+            depths = output_depths(*trace)
+            if depths and (
+                depths[0] != 4 or any(not args.min_loops <= d <= args.max_loops for d in depths[1:])
+            ):
+                raise ValueError(f"Unexpected learned-gate depths for {observed['request_id']}")
+            observed["exit_depths"] = depths
+            observed["learned_gate"] = gate
+        else:
+            observed["exit_depths"] = committed_depths(*trace, observed["decode_budget"])
     write_json(args.output, rows)
 
 
@@ -160,7 +178,11 @@ def main():
     invoke.add_argument("step_log", type=Path)
     invoke.add_argument("output", type=Path)
     invoke.add_argument("--concurrency", type=int, default=1)
-    invoke.add_argument("--decode-budgets", nargs="+", type=int, choices=range(1, 5))
+    policy = invoke.add_mutually_exclusive_group()
+    policy.add_argument("--decode-budgets", nargs="+", type=int, choices=range(1, 5))
+    policy.add_argument("--exit-threshold", type=float)
+    invoke.add_argument("--min-loops", type=int, choices=range(1, 5), default=1)
+    invoke.add_argument("--max-loops", type=int, choices=range(1, 5), default=4)
     reduce = modes.add_parser("score")
     reduce.set_defaults(func=summarize)
     reduce.add_argument("checkpoint", type=Path)
@@ -171,6 +193,11 @@ def main():
     args = parser.parse_args()
     if args.func is prepare and args.regression and args.split != "test":
         parser.error("The 87-question regression uses the test split")
+    if args.func is generate and args.exit_threshold is not None:
+        if not 0 <= args.exit_threshold <= 1 or args.min_loops > args.max_loops:
+            parser.error(
+                "The learned gate requires a threshold in [0, 1] and min-loops <= max-loops"
+            )
     args.func(args)
 
 

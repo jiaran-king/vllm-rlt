@@ -65,7 +65,9 @@ def prompts(workload, model, corpus, vocab_size):
     ]
 
 
-async def complete_stream(session, prompt, *, max_tokens, ignore_eos, depth, served_model):
+async def complete_stream(
+    session, prompt, *, max_tokens, ignore_eos, depth, served_model, loop_args=None
+):
     body = {
         "model": served_model,
         "prompt": prompt,
@@ -78,6 +80,8 @@ async def complete_stream(session, prompt, *, max_tokens, ignore_eos, depth, ser
     }
     if depth is not None:
         body["vllm_xargs"] = {"rlt_target_loops": depth}
+    elif loop_args is not None:
+        body["vllm_xargs"] = loop_args
 
     ids, arrivals = [], []
     request_id, finish, usage = None, None, None
@@ -119,7 +123,7 @@ async def complete_stream(session, prompt, *, max_tokens, ignore_eos, depth, ser
     }
 
 
-async def wave(endpoint, inputs, budgets, workload, served_model):
+async def wave(endpoint, inputs, budgets, workload, served_model, *, loop_args=None):
     slots = asyncio.Semaphore(workload.concurrency)
     start = time.perf_counter()
     async with aiohttp.ClientSession(
@@ -135,6 +139,7 @@ async def wave(endpoint, inputs, budgets, workload, served_model):
                     ignore_eos=workload.prompt_tokens is not None,
                     depth=depth,
                     served_model=served_model,
+                    loop_args=loop_args,
                 )
 
         async with asyncio.TaskGroup() as group:
@@ -195,18 +200,21 @@ async def kv_pressure_metrics(endpoint):
     return metrics
 
 
-async def measure(endpoint, workload, inputs, budgets, repetitions, served_model=SERVED_MODEL):
+async def measure(
+    endpoint, workload, inputs, budgets, repetitions, served_model=SERVED_MODEL, *, loop_args=None
+):
     warmup = await wave(
         endpoint,
         inputs[: workload.concurrency],
         budgets[: workload.concurrency],
         workload,
         served_model,
+        loop_args=loop_args,
     )
     waves = []
     for _ in range(repetitions):
         before = await kv_pressure_metrics(endpoint) if workload.name == "W4" else {}
-        record = await wave(endpoint, inputs, budgets, workload, served_model)
+        record = await wave(endpoint, inputs, budgets, workload, served_model, loop_args=loop_args)
         if workload.name == "W4":
             after = await kv_pressure_metrics(endpoint)
             record["kv_pressure_deltas"] = {
