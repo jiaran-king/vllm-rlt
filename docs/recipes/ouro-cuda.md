@@ -16,6 +16,19 @@ The two Thinking tokenizers use the checkpoint's own chat template.
 Set `chat_template_kwargs.enable_thinking` to `true` on a chat request to
 include the opening reasoning marker.
 
+## Quick start
+
+Install vLLM-RLT and download a checkpoint at the revision above.
+[Getting started](../getting-started.md)
+
+```bash
+hf download ByteDance/Ouro-1.4B-Thinking \
+  --revision 3aaa2224253a92ca45cf2e3d427c360e1ef9c93d --local-dir ./Ouro-1.4B-Thinking
+VLLM_PLUGINS=rlt vllm-rlt serve ./Ouro-1.4B-Thinking \
+  --served-model-name ouro --trust-remote-code --dtype bfloat16 \
+  --max-model-len 8192 --no-async-scheduling --enforce-eager
+```
+
 ## Loop depth
 
 Prefill and the first sampled token use all four passes. A request can set
@@ -117,12 +130,19 @@ job-owned temporary directory and a shutdown trap that waits for the
 service before removing its sockets, temporary storage and attributable
 IPC.
 
-The H20e runs use NVIDIA H20-3e, PyTorch 2.14.0+cu132, BF16 weights and
-KV, one tensor-parallel rank and the LBNHC KV layout. Each model pass
+The H20e runs use NVIDIA H20-3e, driver 580.105.08, PyTorch
+2.14.0+cu132, BF16 weights and KV, one tensor-parallel rank and the
+LBNHC KV layout. Each model pass
 uses its own attention cache. The 1.4B checkpoints have 96 logical
-attention layers and the 2.6B checkpoints have 192.
+attention layers and the 2.6B checkpoints have 192. The paired timings
+use synchronous generation with speculative decoding disabled.
 
 ## Timing protocol
+
+The formal timing service uses RLT runtime
+`46a1d02ffe443ef19a2d594e3311a173475ca322`. To reproduce those results,
+run the service from that revision and use the benchmark client from this
+branch.
 
 Pair A′, B and C on the same GPU. B runs four passes and C assigns a
 mixture of fixed decode budgets per request. The prefill budget stays
@@ -178,12 +198,42 @@ For a separate traced C replay, start the same RLT service with
 command with a fresh output directory and `--repetitions 1`, omitting
 `--pair-fixed-output`.
 `benchmarks.ouro.trace` reads the engine log and the traced receipts to
-report observed first-token and decode depths. Keep the traced run
-outside the timing comparison.
+report observed first-token and decode depths. Use `--per-token` to
+keep output token IDs and their corresponding committed depths in the
+JSON Lines output. Keep the traced run outside the timing comparison.
 
 ```bash
-python -m benchmarks.ouro.trace "$results/rlt-trace.log" "$results/C-traced"
+python -m benchmarks.ouro.trace "$results/rlt-trace.log" "$results/C-traced" \
+  --per-token > "$results/C-token-depths.jsonl"
 ```
+
+## H20e performance
+
+The single-card runs collected 504 timing waves across the four BF16
+checkpoints. The table counts workloads that met every fixed-loop
+performance threshold and workloads where mixed-budget throughput
+exceeded both fixed arms. This campaign fell short of the fixed-loop
+and dynamic-loop performance requirements. [Qualification criteria](https://github.com/InferMatrixLab/vllm-rlt/issues/236)
+
+| Checkpoint | Fixed-loop cases passed / 14 | Mixed-budget throughput cases passed / 14 | W2 A′ / B / C tok/s | W4 A′ / B / C tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Ouro-1.4B | 3 | 4 | 2,432.89 / 2,315.12 / 1,475.58 | 190.33 / 181.44 / 167.74 |
+| Ouro-1.4B-Thinking | 5 | 4 | 2,525.67 / 2,399.72 / 1,506.61 | 191.04 / 181.40 / 168.55 |
+| Ouro-2.6B | 6 | 4 | 1,331.76 / 1,308.56 / 885.00 | 87.94 / 69.57 / 70.03 |
+| Ouro-2.6B-Thinking | 6 | 4 | 1,329.72 / 1,302.26 / 879.93 | 87.98 / 69.48 / 69.95 |
+
+The 2.6B W4 pairs each had 70,976 usable KV token slots. Every timed
+wave recorded 3, 1 and 0 request preemptions for A′, B and C,
+respectively. In separate same-capacity diagnostic waves, the two 2.6B
+checkpoints each recomputed 12,323, 64 and 0 input token positions in
+the three arms. The formal A′ and B median W4 TTFT P50 were about
+24.5 s and 35.0 s.
+
+The branch also contains a later change to skip KV writes that belong
+to unused passes of fixed-budget decode. A paired Ouro-1.4B-Thinking
+W2 probe with 16 output tokens per request measured 756.62 to 883.48
+tok/s for C, with A′ at 1,002.29 tok/s. The full matrix above is pinned
+to the earlier runtime revision.
 
 ## Quality
 
@@ -214,3 +264,97 @@ python -m benchmarks.ouro.quality run http://127.0.0.1:8000 "$results/gsm8k-test
 python -m benchmarks.ouro.quality score "$checkpoint" "$results/gsm8k-test.json" \
   "$results/quality-fixed.json" "$results/gsm8k-score.json" --candidate "$results/quality-mixed.json"
 ```
+
+The formal mixed-budget policy was `2,3,4,4`. The 1.4B Base checkpoint
+exceeded the allowed two-point drop. Its separate historical fixed-depth
+regression passed with 61/87.
+
+| Checkpoint | GSM8K B / C correct out of 256 | Accuracy change (percentage points) | C mean decode depth | B / C mean output tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Ouro-1.4B | 167 / 156 | −4.30 | 3.198 | 110.29 / 111.62 |
+| Ouro-1.4B-Thinking | 214 / 213 | −0.39 | 3.256 | 784.80 / 804.31 |
+| Ouro-2.6B | 179 / 180 | +0.39 | 3.273 | 108.89 / 108.03 |
+| Ouro-2.6B-Thinking | 175 / 180 | +1.95 | 3.282 | 727.86 / 724.30 |
+
+## Learned gate evaluation
+
+The Plugin2 learned gate samples at the pass where it accepts the token.
+The historical delayed policy executes one more pass before sampling,
+subject to the configured maximum. Each policy has its own output
+trajectory. Record throughput, accuracy and the actual exit depth of
+each token under the policy being measured. [Exit-depth acceptance discussion](https://github.com/InferMatrixLab/vllm-rlt/issues/238#issuecomment-7404441366) · [Historical Ouro comparison](https://github.com/InferMatrixLab/vllm-rlt/issues/56#issuecomment-6392835706)
+
+The H20e comparison used runtime `831b4cf4fd87e14a6f06950e10b3e5905ae90dc4`.
+Run the immediate arm from that revision. Apply the
+[delayed-gate patch](../../benchmarks/ouro/delayed-gate.diff) to an
+isolated source copy for the delayed arm, then install that copy in a
+separate environment using the same vLLM wheel and dependencies.
+
+```bash
+delayed_source=$(mktemp -d "${TMPDIR:-/tmp}/ouro-delayed.XXXXXX")
+git archive 831b4cf4fd87e14a6f06950e10b3e5905ae90dc4 | tar -xf - -C "$delayed_source"
+git -C "$delayed_source" apply "$PWD/benchmarks/ouro/delayed-gate.diff"
+```
+
+Run each gate against its own traced service using the frozen questions,
+identical server settings and the same GPU. The output records token IDs
+and the corresponding committed depths. Use a separate service with
+tracing disabled for timing and keep the policy label on every receipt.
+
+```bash
+# On the immediate traced service
+python -m benchmarks.ouro.quality run http://127.0.0.1:8000 "$results/gsm8k-test.json" \
+  "$results/immediate-trace.log" "$results/quality-immediate.json" --concurrency 8 \
+  --exit-threshold 0.2 --min-loops 2 --max-loops 4
+# On the delayed traced service
+python -m benchmarks.ouro.quality run http://127.0.0.1:8000 "$results/gsm8k-test.json" \
+  "$results/delayed-trace.log" "$results/quality-delayed.json" --concurrency 8 \
+  --exit-threshold 0.2 --min-loops 2 --max-loops 4
+python -m benchmarks.ouro.quality score "$checkpoint" "$results/gsm8k-test.json" \
+  "$results/quality-fixed.json" "$results/gsm8k-gate-scores.json" \
+  --candidate "$results/quality-immediate.json" --candidate "$results/quality-delayed.json"
+```
+
+For the W1/W2 short timing probe, use the same launch settings without
+step tracing. Run the snippet once with `arm=immediate` on the immediate
+service and once with `arm=delayed` on the isolated delayed service.
+
+```bash
+python - "$checkpoint" "$model_name" "$results" "$arm" <<'PY'
+import asyncio
+import json
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from benchmarks.ouro.serving import WORKLOADS, measure, prompts
+
+checkpoint, model, results, arm = sys.argv[1:]
+vocab_size = json.loads((Path(checkpoint) / "config.json").read_text())["vocab_size"]
+gate = {"rlt_exit_threshold": 0.2, "rlt_min_loops": 2, "rlt_max_loops": 4}
+policies = [("fixed", None), ("immediate", gate)] if arm == "immediate" else [("delayed", gate)]
+for case in WORKLOADS:
+    if case.key not in {"W1-c1-n8", "W2-c32-n64"}:
+        continue
+    case = replace(case, output_tokens=16)
+    inputs = prompts(case, model, {}, vocab_size)
+    for label, loop_args in policies:
+        receipt = asyncio.run(measure(
+            "http://127.0.0.1:8000", case, inputs, [None] * len(inputs), 3, loop_args=loop_args
+        ))
+        (Path(results) / f"{case.key}-{label}.json").write_text(json.dumps(receipt) + "\n")
+PY
+```
+
+The table shows fixed-four, immediate and delayed policies in that order.
+GSM8K uses 256 paired questions per checkpoint. W2 timing uses 16
+output tokens per request and the median of three waves after warmup.
+The mean depths cover output tokens after the first token in the GSM8K
+run.
+
+| Checkpoint | GSM8K correct out of 256 | Mean decode depth | W2 output tok/s | Questions with a different immediate and delayed token sequence |
+| --- | ---: | ---: | ---: | ---: |
+| Ouro-1.4B | 164 / 143 / 158 | 4.000 / 2.197 / 3.181 | 943.33 / 627.41 / 819.43 | 200 |
+| Ouro-1.4B-Thinking | 217 / 220 / 212 | 4.000 / 2.207 / 3.202 | 963.11 / 653.43 / 765.17 | 256 |
+| Ouro-2.6B | 177 / 181 / 183 | 4.000 / 2.104 / 3.097 | 511.10 / 353.18 / 463.18 | 185 |
+| Ouro-2.6B-Thinking | 174 / 203 / 184 | 4.000 / 2.081 / 3.078 | 525.75 / 409.39 / 425.44 | 256 |

@@ -1,0 +1,49 @@
+--- a/vllm_rlt/models/ouro.py
++++ b/vllm_rlt/models/ouro.py
+@@ -90,6 +90,7 @@
+ class _OuroState:
+     hidden_states: torch.Tensor
+     survival_probability: torch.Tensor | None = None
++    exit_next_pass: bool = False
+
+
+ class _OuroModelState(DefaultModelState):
+@@ -208,13 +209,17 @@
+         )
+
+     def _adaptive_exits(self, spans, states, hidden_rows):
+-        checked = [
+-            (span, state, rows)
+-            for span, state, rows in zip(spans, states, hidden_rows, strict=True)
+-            if span.check_exit and not span.last_core
+-        ]
++        checked = []
++        exits = set()
++        for span, state, rows in zip(spans, states, hidden_rows, strict=True):
++            if not span.check_exit or span.last_core:
++                continue
++            if state.exit_next_pass:
++                exits.add(span.request_id)
++            else:
++                checked.append((span, state, rows))
+         if not checked:
+-            return set()
++            return exits
+         gate_input = (
+             checked[0][2] if len(checked) == 1 else torch.cat([row for _, _, row in checked])
+         )
+@@ -228,11 +233,9 @@
+             reached.append(
+                 (1.0 - survival >= span.exit_threshold) & (span.depth + 1 >= span.min_loops)
+             )
+-        return {
+-            span.request_id
+-            for (span, _, _), done in zip(checked, torch.stack(reached).tolist(), strict=True)
+-            if done
+-        }
++        for (_, state, _), done in zip(checked, torch.stack(reached).tolist(), strict=True):
++            state.exit_next_pass = done
++        return exits
+
+     def _backfill(self, depth, kv, backfill, counts):
+         context = get_forward_context()

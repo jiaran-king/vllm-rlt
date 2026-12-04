@@ -10,7 +10,10 @@ chosen loop depth.
 | --- | --- | --- | --- |
 | Inkling-2 Mini Fixed Loop | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVIDIA CUDA, smoke-tested on B300 | Three passes |
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
-| Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
+| Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
+| Ouro-1.4B-Thinking | [ByteDance/Ouro-1.4B-Thinking](https://huggingface.co/ByteDance/Ouro-1.4B-Thinking) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
+| Ouro-2.6B | [ByteDance/Ouro-2.6B](https://huggingface.co/ByteDance/Ouro-2.6B) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
+| Ouro-2.6B-Thinking | [ByteDance/Ouro-2.6B-Thinking](https://huggingface.co/ByteDance/Ouro-2.6B-Thinking) | NVIDIA H20e, BF16 | Four by default, request budget or learned exit |
 
 ## Adaptive Computation
 
@@ -99,9 +102,9 @@ parallelism gates. [Compatibility](compatibility.md#feature-gates) ·
 ## Ouro-1.4B
 
 Ouro runs recurrent Core passes and exposes the final or exited state
-directly for sampling. On decode, its gate can choose an earlier exit.
-The adapter backfills skipped cache depths for future tokens. For a first
-run, use synchronous eager serving and the checkpoint's full depth.
+directly for sampling. On decode, its learned gate can choose an earlier
+exit and backfill skipped cache depths for future tokens. For a first run,
+use synchronous eager serving and the checkpoint's full depth.
 
 ```bash
 hf download ByteDance/Ouro-1.4B --revision 574fa66cb8bf5abdc979642d01cf2b79b16bfab1 --local-dir ./ouro
