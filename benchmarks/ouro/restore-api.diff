@@ -1,0 +1,15 @@
+--- a/vllm/model_executor/models/ouro.py
++++ b/upstream_ouro.py
+@@ -57,2 +57,2 @@
+-from .interfaces import SupportsLoRA
+-from .utils import (
++from vllm.model_executor.models.interfaces import SupportsLoRA
++from vllm.model_executor.models.utils import (
+@@ -168 +167,0 @@
+-            dual_chunk_attention_config=dual_chunk_attention_config,
+@@ -444,4 +443 @@
+-        loader = AutoWeightsLoader(
+-            self,
+-            skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
+-        )
++        loader = AutoWeightsLoader(self)
