@@ -22,9 +22,11 @@ Prefill and the first sampled token use all four passes. A request can set
 `vllm_xargs.rlt_target_loops` to 1–4 for subsequent decode tokens. To use
 the checkpoint's learned gate, supply `rlt_exit_threshold` and optional
 `rlt_min_loops` and `rlt_max_loops` in `vllm_xargs`. The threshold is
-applied to the cumulative exit probability across passes. When decode
-exits early, the worker writes the current pass's K and V to the
-remaining pass caches for that position.
+applied to the cumulative exit probability across passes. When the
+learned gate exits early, the worker writes the current pass's K and V
+to the remaining pass caches so a later token can visit them. A fixed
+request budget leaves those deeper decode positions unused. Prefix
+caching publishes the prompt's full-depth KV.
 
 The CUDA path uses native Triton attention, BF16 GEMM, fused residual
 RMSNorm and packed SiLU. Ouro runs Core directly and samples at the

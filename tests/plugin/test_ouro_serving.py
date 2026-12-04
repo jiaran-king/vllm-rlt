@@ -119,6 +119,19 @@ def test_ouro_forced_gate_exit_matches_decode_budget(ouro_service):
     ]
 
 
+def test_ouro_prefix_cache_excludes_fixed_budget_decode(ouro_service):
+    endpoint, _, trace = ouro_service
+    prompt = diagnostic_prompts()["prefix"][1][0]["prompt"]
+    options = {"cache_salt": "ouro-fixed-budget-decode"}
+    shallow = complete(endpoint, prompt, depth=2, max_tokens=64, **options)
+    continuation = prompt + tokens(shallow)
+    full = complete(endpoint, continuation, **options)
+    assert 512 <= cached_tokens(full) <= len(prompt)
+    assert committed_depths(trace, full) == [
+        (i, 4) for i in range(len(continuation), len(continuation) + OUTPUT_TOKENS)
+    ]
+
+
 def test_ouro_gate_can_exit_one_row_while_another_continues(ouro_service):
     endpoint, _, trace = ouro_service
     prompt = diagnostic_prompts()["short"][1][0]["prompt"]

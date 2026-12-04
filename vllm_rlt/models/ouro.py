@@ -158,11 +158,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     hidden_states, (0, 0, 0, positions.numel() - live_tokens)
                 )
         can_backfill = depth + 1 < self.config.total_ut_steps
-        exits_early = can_backfill and any(
-            not span.prefill and (span.last_core or span.check_exit) for span in spans
-        )
+        # Only adaptive decode can later visit a depth skipped for this token.
+        # The scheduler publishes only the full-depth prompt to the prefix cache.
+        adaptive_kv = can_backfill and any(span.check_exit for span in spans)
         hidden_states, kv = self._execute_pass(
-            step, positions, hidden_states, depth, can_backfill=can_backfill, needs_kv=exits_early
+            step, positions, hidden_states, depth, can_backfill=can_backfill, needs_kv=adaptive_kv
         )
         live_hidden = hidden_states[:live_tokens]
         hidden_rows = live_hidden.split(counts)
@@ -178,10 +178,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             else:
                 state.hidden_states = rows
                 step.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
-        if kv and exits_early:
+        if kv and adaptive_kv:
             backfill = [
-                terminal and not span.prefill
-                for span, terminal in zip(spans, finished, strict=True)
+                terminal and span.check_exit for span, terminal in zip(spans, finished, strict=True)
             ]
             if any(backfill):
                 self._backfill(depth, kv, backfill, counts)
