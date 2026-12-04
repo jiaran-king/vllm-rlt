@@ -129,7 +129,7 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_sche
     s = batch_scheduler_factory(ouro=True, prefix=True, tokens=8)
     free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     for name in ("warm", "repeat"):
-        req = request(name, prompt=list(range(8)), max_tokens=1, block_hasher=hasher)
+        req = request(name, prompt=list(range(8)), max_tokens=2, block_hasher=hasher)
         s.add_request(req)
         for depth in range(4):
             step = dispatch(s, Op.SAME_DEPTH_CORE_FULL if name == "warm" else Op.CORE_BEST_EFFORT)
@@ -137,7 +137,15 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_sche
             assert (span.token_start, span.token_count, span.depth, span.chunk_id) == (
                 (0, 8, depth, 0) if name == "warm" else (4, 4, depth, 0)
             )
-            complete(s, step)
+            results = complete(s, step)
+        stats = results[0].outputs[0].prefill_stats
+        assert stats.num_prompt_tokens == 8
+        assert stats.num_local_cached_tokens == (4 if name == "repeat" else 0)
+        while s.has_request(name):
+            results = complete(s, s.schedule())
+            assert all(
+                item.prefill_stats is None for result in results.values() for item in result.outputs
+            )
         assert not s.has_request(name)
         assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free
 
