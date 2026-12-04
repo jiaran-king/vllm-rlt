@@ -427,9 +427,9 @@ class LoopModelRunner(GPUModelRunner):
                 step.decode_slot_capacity = self.max_num_reqs
             if core_samples and self._trace_steps:
                 logger.info(
-                    "rlt core forward depth=%d prefill=%s requests=%d tokens=%d",
+                    "rlt core forward depth=%d prefill_rows=%d requests=%d tokens=%d",
                     spans[0].depth,
-                    spans[0].prefill,
+                    sum(span.prefill for span in spans),
                     len(spans),
                     group_output.total_num_scheduled_tokens,
                 )
@@ -522,12 +522,15 @@ class LoopModelRunner(GPUModelRunner):
     ) -> dict[ExecutionGroupKey, list[LoopSpan]]:
         groups: dict[ExecutionGroupKey, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
+        # A learned gate reads its result on the host. Keep its decode batch
+        # out of the breakable prefill path and retain FULL decode replay.
+        separate_prefill = core_samples and any(span.check_exit for span in spans)
         key: ExecutionGroupKey
         for span in spans:
             if compact_core or op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
-                key = span.depth, span.prefill, False
+                key = span.depth, separate_prefill and span.prefill, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
