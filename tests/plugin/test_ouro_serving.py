@@ -140,6 +140,15 @@ def test_ouro_reduced_decode_matches_native_depth(ouro_service):
     )
 
 
+def test_ouro_replays_decode_and_prefill_graphs(ouro_service):
+    if os.environ.get("RLT_OURO_REQUIRE_GRAPHS") != "1":
+        pytest.skip("requires a traced CUDA Graph server")
+    _, _, trace = ouro_service
+    log = trace.read_text()
+    assert "rlt graph replay mode=FULL op=core tokens=" in log
+    assert "rlt graph replay mode=PIECEWISE op=core tokens=" in log
+
+
 def test_ouro_thinking_chat_uses_checkpoint_template(ouro_service):
     if os.environ.get("RLT_OURO_THINKING") != "1":
         pytest.skip("requires a Thinking checkpoint")

@@ -237,8 +237,9 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
     graphs.verify_query_len = 9
     shapes = []
 
-    def warm_shape(runner, model_capture, requests, tokens, prefill, loop_targets):
+    def warm_shape(runner, model_capture, layout, requests, tokens, prefill, loop_targets):
         assert model_capture is capture
+        assert layout.has_prelude and layout.has_coda
         shapes.append((requests, tokens, prefill, loop_targets))
         entries = max(loop_targets) + 1 + len(loop_targets)
         if not prefill and tokens in (4, 18):
@@ -310,7 +311,8 @@ def test_packed_graph_capture_leaves_the_serving_kv_view_unbound(monkeypatch):
     assert state._packed_loop_cache is None
 
 
-def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
+@pytest.mark.parametrize("has_outer_ops", [False, True])
+def test_piecewise_capture_matches_native_dummy_rows(monkeypatch, has_outer_ops):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
 
@@ -349,9 +351,14 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
     graphs.config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
     calls = []
 
-    graphs._warm_shape(runner, None, 2, 11, True, (2,))
+    graphs._warm_shape(
+        runner, None, LoopLayout(2, has_outer_ops, has_outer_ops, True), 2, 11, True, (2,)
+    )
 
-    assert calls == [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CORE, LoopOp.CODA]
+    expected = [LoopOp.CORE, LoopOp.CORE]
+    if has_outer_ops:
+        expected = [LoopOp.PRELUDE, *expected, LoopOp.CODA]
+    assert calls == expected
 
 
 @pytest.mark.parametrize(
@@ -567,6 +574,7 @@ def _ordinary_tau_fixture(monkeypatch):
     graphs.sizes = {1, 2}
     graphs.entries = {}
     graphs._full_layout_ids = {}
+    graphs.trace_steps = False
     graphs.warming_up = True
     graphs.capture_stream = stream
     graphs._capture_stacks = {}
