@@ -90,9 +90,11 @@ def test_c16_all_kv_blocked_or_alternate_same_stage_entry(batch_scheduler_factor
 
 @pytest.mark.parametrize("rows", [3, 4], ids=["reuse-page", "preempt-for-page"])
 def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_factory, rows):
+    from vllm.v1.engine import EngineCoreEventType
     from vllm.v1.request import RequestStatus
 
     s = batch_scheduler_factory(tokens=8, slots=2)
+    s.collect_stats = True
     pool = s._kv_cache_manager.block_pool
     initial_free = pool.get_num_free_blocks()
     for name in ("a", "b"):
@@ -108,11 +110,14 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_fa
             assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
             assert victim.request.status == RequestStatus.PREEMPTED
             assert victim.request.num_preemptions == 1 and not victim.spans
+            assert victim.request.events[-1].type is EngineCoreEventType.PREEMPTED
             assert not any(s._kv_cache_manager.get_block_ids("b"))
         else:
             assert step.num_scheduled_tokens == {"a": 1, "b": 1} and not step.finished_req_ids
             assert victim.request.status == RequestStatus.RUNNING
             assert victim.request.num_preemptions == 0
+        assert s.make_stats().num_preempted_reqs == (rows == 4)
+        assert s.make_stats().num_preempted_reqs == 0
         complete(s, step)
         s.finish_requests(None, aborted())
     finally:
@@ -123,10 +128,12 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_fa
 def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_scheduler_factory):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.engine import EngineCoreEventType
 
     init_none_hash(sha256)
     hasher = get_request_block_hasher(4, sha256)
     s = batch_scheduler_factory(ouro=True, prefix=True, tokens=8)
+    s.collect_stats = True
     free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     for name in ("warm", "repeat"):
         req = request(name, prompt=list(range(8)), max_tokens=2, block_hasher=hasher)
@@ -138,7 +145,13 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_sche
                 (0, 8, depth, 0) if name == "warm" else (4, 4, depth, 0)
             )
             results = complete(s, step)
-        stats = results[0].outputs[0].prefill_stats
+        (out,) = results[0].outputs
+        assert [event.type for event in out.events] == [
+            EngineCoreEventType.QUEUED,
+            EngineCoreEventType.SCHEDULED,
+        ]
+        assert out.events[0].timestamp <= out.events[1].timestamp
+        stats = out.prefill_stats
         assert stats.num_prompt_tokens == 8
         assert stats.num_local_cached_tokens == (4 if name == "repeat" else 0)
         while s.has_request(name):

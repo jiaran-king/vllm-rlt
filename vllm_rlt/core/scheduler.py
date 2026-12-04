@@ -19,7 +19,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.utils import check_stop
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -144,6 +144,7 @@ class LoopScheduler(SchedulerInterface):
         ):
             raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
         self.collect_stats = collect_stats
+        self._num_preempted_reqs = 0
         self._kv_cache_manager: KVCacheManager = LoopKVCacheManager(
             kv_cache_config,
             self.max_model_len,
@@ -183,6 +184,8 @@ class LoopScheduler(SchedulerInterface):
             )
             return
         self._request_states[request.request_id] = _RequestState(request)
+        if self.collect_stats:
+            request.record_event(EngineCoreEventType.QUEUED)
 
     def _validate_request(self, request: LoopRequest) -> None:
         if request.request_id in self._request_states:
@@ -243,6 +246,8 @@ class LoopScheduler(SchedulerInterface):
             if previous is None:
                 counts[request_id] = span.token_count
                 if not state.known_to_worker:
+                    if self.collect_stats:
+                        request.record_event(EngineCoreEventType.SCHEDULED)
                     if request.prefill_stats is not None and request.num_preemptions == 0:
                         request.prefill_stats.set(
                             num_prompt_tokens=request.num_prompt_tokens,
@@ -1046,6 +1051,9 @@ class LoopScheduler(SchedulerInterface):
             self._req_ids_to_remove_from_worker.add(request.request_id)
         self._num_active_prefill_spans -= sum(work.prefill for work in state.spans.values())
         reset_preempted_request(state)
+        if self.collect_stats:
+            self._num_preempted_reqs += 1
+            request.record_event(EngineCoreEventType.PREEMPTED)
 
     def _update_span_after_schedule(
         self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
@@ -1251,6 +1259,7 @@ class LoopScheduler(SchedulerInterface):
                 ),
                 finish_reason=request.get_finished_reason(),
                 stop_reason=request.stop_reason,
+                events=request.take_events(),
                 prefill_stats=prefill_stats,
             )
         )
@@ -1336,9 +1345,11 @@ class LoopScheduler(SchedulerInterface):
         if not self.collect_stats:
             return None
         running, waiting = self.get_request_counts()
+        num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         return SchedulerStats(
             num_running_reqs=running,
             num_waiting_reqs=waiting,
+            num_preempted_reqs=num_preempted_reqs,
             kv_cache_usage=self._kv_cache_manager.usage,
         )
 
