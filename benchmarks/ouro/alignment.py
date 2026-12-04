@@ -96,6 +96,16 @@ def main():
         if name == "prefix":
             for receipt, response in zip(receipts[name], responses, strict=True):
                 receipt["cached_tokens"] = cached_tokens(response)
+    _, cases = diagnostic_prompts()["batch"]
+    receipts["native_batch_shapes"] = [
+        [
+            tokens(response)
+            for response in gather_completions(
+                args.endpoint, cases, size, cache_salt=f"shape-{size}"
+            )
+        ]
+        for size in (2, 3, 4)
+    ]
     args.output.write_text(json.dumps(receipts, indent=2) + "\n")
 
 

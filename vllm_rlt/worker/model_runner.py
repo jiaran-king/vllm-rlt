@@ -425,6 +425,14 @@ class LoopModelRunner(GPUModelRunner):
             )
             if ordinary_decode:
                 step.decode_slot_capacity = self.max_num_reqs
+            if core_samples and self._trace_steps:
+                logger.info(
+                    "rlt core forward depth=%d prefill=%s requests=%d tokens=%d",
+                    spans[0].depth,
+                    spans[0].prefill,
+                    len(spans),
+                    group_output.total_num_scheduled_tokens,
+                )
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result
@@ -519,7 +527,7 @@ class LoopModelRunner(GPUModelRunner):
             if compact_core or op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
-                key = span.request_id
+                key = span.depth, span.prefill, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:

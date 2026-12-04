@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -62,7 +63,10 @@ def test_ouro_full_depth_matches_reference(ouro_service, scenario):
         # A′ can change its greedy choice when BF16 matmuls use a different batch size.
         # Require an exact native trajectory from one of the observed execution shapes.
         serial = reference["serial"][row] if scenario == "batch" else expected
-        if tokens(response) not in (expected["tokens"], serial["tokens"]):
+        alternatives = [expected["tokens"], serial["tokens"]]
+        if scenario == "batch":
+            alternatives.extend(batch[row] for batch in reference["native_batch_shapes"])
+        if tokens(response) not in alternatives:
             first = next(
                 i
                 for i, (actual, target) in enumerate(
@@ -84,8 +88,8 @@ def test_ouro_full_depth_matches_reference(ouro_service, scenario):
 
 def test_ouro_decode_budgets_match_serial_and_trace(ouro_service):
     endpoint, _, trace = ouro_service
-    _, rows = diagnostic_prompts()["batch"]
-    cases = [{**case, "depth": depth} for case, depth in zip(rows, (1, 2, 3, None), strict=True)]
+    prompt = diagnostic_prompts()["short"][1][0]["prompt"]
+    cases = [{"prompt": prompt, "depth": depth} for depth in (1, 2, 3, None)]
     serial = gather_completions(endpoint, cases, concurrency=1)
     concurrent = gather_completions(endpoint, cases, concurrency=4)
     for case, expected, actual in zip(cases, serial, concurrent, strict=True):
@@ -106,6 +110,22 @@ def test_ouro_forced_gate_exit_matches_decode_budget(ouro_service):
     assert committed_depths(trace, forced)[1:] == [
         (i, 2) for i in range(len(prompt) + 1, len(prompt) + OUTPUT_TOKENS)
     ]
+
+
+def test_ouro_gate_can_exit_one_row_while_another_continues(ouro_service):
+    endpoint, _, trace = ouro_service
+    prompt = diagnostic_prompts()["short"][1][0]["prompt"]
+    gate = {"rlt_min_loops": 2, "rlt_exit_threshold": 0.0}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        forced = pool.submit(complete, endpoint, prompt, vllm_xargs=gate)
+        full = pool.submit(complete, endpoint, prompt)
+        early = forced.result()
+        late = full.result()
+    for response, depth in ((early, 2), (late, 4)):
+        assert [loop for _, loop in committed_depths(trace, response)] == [4] + [depth] * (
+            OUTPUT_TOKENS - 1
+        )
+        assert tokens(response) == tokens(complete(endpoint, prompt, depth=depth))
 
 
 def test_ouro_reduced_decode_matches_native_depth(ouro_service):
