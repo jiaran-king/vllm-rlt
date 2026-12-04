@@ -2,8 +2,6 @@
 
 import argparse
 import json
-import re
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
@@ -21,8 +19,7 @@ from benchmarks.gsm8k import (
     write_json,
 )
 from benchmarks.ouro.alignment import complete, tokens
-
-COMMIT = re.compile(r"rlt commit request=(\S+)-0(?:-[^ ]+)? position=(\d+) depth=(\d+)")
+from benchmarks.ouro.trace import committed_depths, read_commits
 
 
 def prepare(args):
@@ -84,22 +81,15 @@ def generate(args):
             }
 
         rows = list(pool.map(send, range(len(work)), work))
-        events = defaultdict(list)
-        for line in log:
-            if match := COMMIT.search(line):
-                req, position, depth = match.groups()
-                events[req].append((int(position), int(depth)))
+        events = read_commits(log)
     for supplied, observed in zip(work, rows, strict=True):
-        start = len(supplied["prompt_ids"])
-        committed = events[observed["request_id"]]
-        count = len(observed["token_ids"])
-        if [pos for pos, _ in committed] != list(range(start, start + count)):
-            raise ValueError(f"Incomplete loop trace for question {supplied['id']}")
-        depths = [depth for _, depth in committed]
-        expected = [4] + [observed["decode_budget"] or 4] * (count - 1)
-        if count and depths != expected:
-            raise ValueError(f"Unexpected loop depths for question {supplied['id']}")
-        observed["exit_depths"] = depths
+        observed["exit_depths"] = committed_depths(
+            events,
+            observed["request_id"],
+            len(supplied["prompt_ids"]),
+            len(observed["token_ids"]),
+            observed["decode_budget"],
+        )
     write_json(args.output, rows)
 
 
