@@ -116,9 +116,8 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_fa
             assert step.num_scheduled_tokens == {"a": 1, "b": 1} and not step.finished_req_ids
             assert victim.request.status == RequestStatus.RUNNING
             assert victim.request.num_preemptions == 0
-        assert s.make_stats().num_preempted_reqs == (rows == 4)
+        assert complete(s, step)[0].scheduler_stats.num_preempted_reqs == (rows == 4)
         assert s.make_stats().num_preempted_reqs == 0
-        complete(s, step)
         s.finish_requests(None, aborted())
     finally:
         pool.free_blocks(held)

@@ -1230,6 +1230,10 @@ class LoopScheduler(SchedulerInterface):
             for client in clients
         }
         self._finished_req_ids_by_client.clear()
+        if (stats := self.make_stats()) is not None:
+            if (output := next(iter(results.values()), None)) is None:
+                results[0] = output = EngineCoreOutputs()
+            output.scheduler_stats = stats
         return results
 
     def _commit_tokens(
