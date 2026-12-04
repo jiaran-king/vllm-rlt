@@ -465,6 +465,7 @@ class LoopInputBuilder:
             (row_keys is not None or block_rows)
             and (not explicit_positions or block_rows)
             and getattr(runner, "_early_uva_release", False)
+            and not getattr(runner.model, "rlt_core_samples", False)
             and runner.parallel_config.world_size == 1
             and runner.fast_prefill is None
             and runner.model_config.rswa_window is None
@@ -685,7 +686,6 @@ class LoopInputBuilder:
     ) -> bool:
         return (
             not runner._decode_pipeline
-            and not getattr(runner.model, "rlt_core_samples", False)
             and runner.pcp_manager is None
             and runner.dcp_size == 1
             and runner.ubatch_runner is None

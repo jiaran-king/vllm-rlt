@@ -7,7 +7,67 @@ import torch
 
 from tests.plugin._runner_helpers import _make_runner
 from tests.plugin._scheduler_helpers import complete, request
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+
+
+def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.models.ouro import _OuroModelState
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+    runner = _make_runner()
+    runner.model = SimpleNamespace(rlt_core_samples=True)
+    runner.req_states = SimpleNamespace(num_computed_tokens_np=np.array([8, 10, 12]))
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1, world_size=1)
+    runner.model_state = object.__new__(_OuroModelState)
+    runner._decode_pipeline = False
+    runner._early_uva_release = True
+    runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
+    runner.dcp_size = 1
+    runner._loop_cudagraph_manager = SimpleNamespace(
+        mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        padded_decode_size=lambda tokens: tokens + 1,
+    )
+    prepared, metadata_modes = [], []
+
+    def native_inputs(runner, output, state, descriptor, loras):
+        prepared.append(descriptor)
+        return SimpleNamespace(
+            req_ids=state.req_ids,
+            num_tokens=state.num_tokens,
+            input_ids=torch.ones(descriptor.num_tokens),
+            positions=torch.ones(descriptor.num_tokens),
+        )
+
+    def native_metadata(model_state, batch, mode):
+        metadata_modes.append(mode)
+        return {}
+
+    monkeypatch.setattr(GPUModelRunner, "prepare_inputs", native_inputs)
+    monkeypatch.setattr(DefaultModelState, "prepare_attn", native_metadata)
+    state = _ordinary_state(slots=(0, 1, 2), counts=(1, 1, 1), req_ids=("a", "b", "c"))
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 3, 3)
+    for depth in (0, 1):
+        spans = tuple(
+            LoopSpan(req, start, 1, depth)
+            for req, start in zip(state.req_ids, (8, 10, 12), strict=True)
+        )
+        context = loop_execution.set(LoopExecution(LoopOp.CORE, spans, {}, {}))
+        try:
+            batch = runner.prepare_inputs(None, state, desc, 0)
+            assert batch.positions.tolist() == [1, 1, 1, 0]
+            runner.model_state.prepare_attn(batch, desc.cg_mode)
+        finally:
+            loop_execution.reset(context)
+
+    assert len(prepared) == 1
+    assert (prepared[0].num_tokens, prepared[0].num_reqs) == (4, 4)
+    assert metadata_modes == [CUDAGraphMode.FULL]
 
 
 @pytest.fixture
@@ -59,6 +119,7 @@ def _ordinary_state(slots=(3, 1), counts=(1, 1), *, prefill=False, req_ids=("a",
         num_tokens=sum(counts),
         idx_mapping_np=np.asarray(slots, dtype=np.intp),
         num_scheduled_tokens=np.asarray(counts, dtype=np.int32),
+        num_draft_tokens_np=None,
         prefill_len_np=np.ones(len(slots), dtype=np.int32),
         num_computed_prefill_tokens_np=np.ones(len(slots), dtype=np.int32),
         is_prefilling_np=np.full(len(slots), prefill),

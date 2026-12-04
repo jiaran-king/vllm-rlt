@@ -420,7 +420,7 @@ class LoopModelRunner(GPUModelRunner):
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
                 not compact_core
-                and merge_core
+                and (merge_core or core_samples)
                 and any(span.last_core != spans[0].last_core for span in spans[1:])
             )
             if ordinary_decode:

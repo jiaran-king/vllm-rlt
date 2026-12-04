@@ -96,6 +96,20 @@ class _OuroModelState(DefaultModelState):
     def create_loop_graph_capture(self, runner, *, has_prefill_shapes):
         return LoopGraphCapture()
 
+    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
+        step = loop_execution.get()
+        if step is not None and step.cudagraph_mode_override is not None:
+            # The outer MRv2 forward still uses its original eager descriptor.
+            cudagraph_mode = step.cudagraph_mode_override
+        prepared = step.prepared_batch if step is not None else None
+        if prepared is None:
+            return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        if prepared.attn_metadata is None:
+            prepared.attn_metadata = super().prepare_attn(
+                input_batch, cudagraph_mode, *args, **kwargs
+            )
+        return prepared.attn_metadata
+
 
 class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
