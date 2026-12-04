@@ -31,6 +31,8 @@ def ouro_service():
         )
     endpoint = os.environ["RLT_OURO_URL"]
     reference = json.loads(Path(os.environ["RLT_OURO_REFERENCE"]).read_text())
+    if eager_path := os.environ.get("RLT_OURO_EAGER_REFERENCE"):
+        reference["eager_prefix"] = json.loads(Path(eager_path).read_text())["prefix"]
     return endpoint, reference, Path(os.environ["RLT_OURO_TRACE"])
 
 
@@ -66,6 +68,8 @@ def test_ouro_full_depth_matches_reference(ouro_service, scenario):
         alternatives = [expected["tokens"], serial["tokens"]]
         if scenario == "batch":
             alternatives.extend(batch[row] for batch in reference["native_batch_shapes"])
+        if scenario == "prefix" and "eager_prefix" in reference:
+            alternatives.append(reference["eager_prefix"][row]["tokens"])
         if tokens(response) not in alternatives:
             first = next(
                 i
