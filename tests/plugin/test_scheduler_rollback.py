@@ -163,7 +163,7 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_sche
 
 
 def test_c16_one_available_page_can_advance_a_larger_entry(batch_scheduler_factory):
-    s = batch_scheduler_factory(tokens=8)
+    s = batch_scheduler_factory(tokens=8, reserve_full_input=False)
     seed(s, "prompt", PRE, 8)
     pool = s._kv_cache_manager.block_pool
     free = pool.get_num_free_blocks()

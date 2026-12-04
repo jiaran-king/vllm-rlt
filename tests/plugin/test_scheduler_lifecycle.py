@@ -1,6 +1,6 @@
 import pytest
 
-from tests.plugin._scheduler_helpers import complete, request
+from tests.plugin._scheduler_helpers import complete, request, seed
 from vllm_rlt.core.loop_types import LoopOp
 
 
@@ -61,6 +61,27 @@ def test_waiting_prefill_cannot_preempt_running_request(scheduler_factory, monke
     assert scheduler.get_request_counts() == (2, 1)
     assert scheduler._kv_cache_manager.get_block_ids("b") == b_blocks
     assert not decode.finished_req_ids
+
+
+@pytest.mark.parametrize("reserve_full_input", [False, True])
+def test_chunked_prefill_admission_checks_full_input(scheduler_factory, reserve_full_input):
+    scheduler = scheduler_factory(
+        ouro=True,
+        max_num_batched_tokens=8,
+        long_prefill_token_threshold=4,
+        num_kv_blocks=5,
+        reserve_full_input=reserve_full_input,
+    )
+    seed(scheduler, "running", LoopOp.CORE, rows=4, max_tokens=1)
+    scheduler.add_request(request("waiting", prompt=list(range(16)), max_tokens=1))
+
+    first = scheduler.schedule()
+    assert ("waiting" in first.num_scheduled_tokens) is not reserve_full_input
+    complete(scheduler, first)
+    for _ in range(3):
+        complete(scheduler, scheduler.schedule())
+    assert not scheduler.has_request("running")
+    assert scheduler.schedule().num_scheduled_tokens == {"waiting": 4}
 
 
 def test_prefix_hit_requires_the_final_op(scheduler_factory):

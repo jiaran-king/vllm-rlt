@@ -89,6 +89,7 @@ class LoopScheduler(SchedulerInterface):
             getattr(config, "max_num_scheduled_tokens", None) or self.max_num_batched_tokens,
             self.max_num_batched_tokens,
         )
+        self._reserve_full_input = config.scheduler_reserve_full_isl
         self.options = options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
@@ -979,7 +980,16 @@ class LoopScheduler(SchedulerInterface):
         ):
             blocks: KVCacheBlocks | None = kv.empty_kv_cache_blocks
         else:
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv,
+                request,
+                reserve,
+                hit_blocks,
+                hit_count,
+                full_sequence_must_fit=(
+                    self._reserve_full_input and request.status != RequestStatus.RUNNING
+                ),
+            )
         if blocks is None and block is not None:
             # Speculative positions are optional. Keep decode moving under KV pressure.
             reserve -= block.token_count - count
