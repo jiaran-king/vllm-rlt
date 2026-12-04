@@ -10,9 +10,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
-from vllm.platforms import current_platform
 
-from vllm_rlt.ops._extension import try_load_extension
 from vllm_rlt.worker.loop_execution import loop_execution
 
 
@@ -37,16 +35,6 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
     def __init__(self, vllm_config, prefix):
         super().__init__(vllm_config, prefix)
         config = vllm_config.model_config.hf_config
-        if (
-            vllm_config.quant_config is None
-            and current_platform.is_cuda()
-            and vllm_config.device_config.device_type == "cuda"
-            and vllm_config.model_config.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and try_load_extension()
-        ):
-            from vllm_rlt.ops.silu_and_mul import RltSiluAndMul
-
-            self.mlp.act_fn = RltSiluAndMul()
         self.input_layernorm_2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm_2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         owner = self.self_attn.attn
@@ -64,35 +52,39 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
             for depth in range(1, config.total_ut_steps)
         )
 
-    def _project_qkv(self, positions, hidden_states):
+    def _project_qkv(self, positions, hidden_states, residual):
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
         attention = self.self_attn
-        normalized = self.input_layernorm(hidden_states)
-        qkv, _ = attention.qkv_proj(normalized)
+        qkv, _ = attention.qkv_proj(hidden_states)
         query, key, value = qkv.split(
             [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
         )
         query, key = attention.rotary_emb(positions, query, key)
-        return query, key, value
+        return query, key, value, residual
 
-    def _apply_attention_output_and_mlp(self, hidden_states, attention_output):
+    def _apply_attention_output_and_mlp(self, attention_output, residual):
         projected, _ = self.self_attn.o_proj(attention_output)
-        hidden_states = hidden_states + self.input_layernorm_2(projected)
-        return hidden_states + self.post_attention_layernorm_2(
-            self.mlp(self.post_attention_layernorm(hidden_states))
+        hidden_states, residual = self.post_attention_layernorm(
+            self.input_layernorm_2(projected), residual
         )
+        return self.post_attention_layernorm_2(self.mlp(hidden_states)), residual
 
     def _get_attention_for_depth(self, depth):
         return self.pass_caches[depth - 1] if depth else self.self_attn.attn
 
-    def forward(self, positions, hidden_states, depth):
-        query, key, value = self._project_qkv(positions, hidden_states)
-        hidden_states = self._apply_attention_output_and_mlp(
-            hidden_states, self._get_attention_for_depth(depth)(query, key, value)
+    def forward(self, positions, hidden_states, residual, depth):
+        query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
+        hidden_states, residual = self._apply_attention_output_and_mlp(
+            self._get_attention_for_depth(depth)(query, key, value), residual
         )
-        return hidden_states, key, value
+        return hidden_states, residual, key, value
 
-    def forward_mixed(self, positions, hidden_states, groups):
-        query, key, value = self._project_qkv(positions, hidden_states)
+    def forward_mixed(self, positions, hidden_states, residual, groups):
+        query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
         attention = torch.empty_like(query)
         context = get_forward_context()
         original = context.slot_mapping
@@ -103,7 +95,8 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
                 attention.index_copy_(0, rows, output.index_select(0, rows))
         finally:
             context.slot_mapping = original
-        return self._apply_attention_output_and_mlp(hidden_states, attention), key, value
+        hidden_states, residual = self._apply_attention_output_and_mlp(attention, residual)
+        return hidden_states, residual, key, value
 
 
 @dataclass(slots=True)
@@ -195,11 +188,14 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
 
         groups = [(depth, *build_slots(rows)) for depth, rows in by_depth.items()]
         hidden_states = torch.cat([state.hidden_states for state in states])
+        residual = None
         kv = []
         for layer in self.model.layers:
-            hidden_states, key, value = layer.forward_mixed(positions, hidden_states, groups)
+            hidden_states, residual, key, value = layer.forward_mixed(
+                positions, hidden_states, residual, groups
+            )
             kv.append((key, value))
-        hidden_states = self.model.norm(hidden_states)
+        hidden_states, _ = self.model.norm(hidden_states, residual)
 
         checked = [
             (span, state, start)
@@ -248,9 +244,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         return hidden_states
 
     def _run_pass(self, positions, hidden_states, depth, *, capture_kv):
+        residual = None
         kv = []
         for layer in self.model.layers:
-            hidden_states, key, value = layer(positions, hidden_states, depth)
+            hidden_states, residual, key, value = layer(positions, hidden_states, residual, depth)
             if capture_kv:
                 kv.append((key, value))
-        return self.model.norm(hidden_states), kv
+        hidden_states, _ = self.model.norm(hidden_states, residual)
+        return hidden_states, kv
